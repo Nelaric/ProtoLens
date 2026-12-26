@@ -191,8 +191,8 @@ public:
      * @param priority Optional override. Larger values run earlier.
      * @param selector Unique rule name within this path, empty by default.
      * @param matches Optional predicate whose captures outlive the node.
-     * @validation CliName checks each word. Reserve the help root and require
-     * a name for every predicate and a predicate for every name.
+     * @validation CliName checks each word. Reserve the help and version
+     * roots. Selector names and predicates must be provided together.
      * @throws std::invalid_argument For a malformed registration.
      */
     explicit CommandSpec(std::initializer_list<std::string_view> path, std::string description = {},

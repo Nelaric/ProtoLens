@@ -6,6 +6,12 @@
 
 <h1 align="center">ProtoLens</h1>
 
+<p align="center">
+  <a href="https://github.com/Nelaric/ProtoLens/custom-properties">
+    <img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fapi.github.com%2Frepos%2FNelaric%2FProtoLens&amp;query=%24.custom_properties.nelaric_version&amp;prefix=v&amp;label=version&amp;color=blue" alt="版本">
+  </a>
+</p>
+
 <p align="center">面向未知二进制网络协议的 AI 辅助逆向分析工具</p>
 
 拿到一组没有格式说明的二进制报文，怎样判断消息从哪里开始、在哪里结束？哪些字节记录了长度，哪些可能表示消息类型？ProtoLens 的目标是让 AI 对照多条报文提出假设，标出支持或反驳每种假设的字节，帮助分析者选择下一条值得采集的样本。
@@ -53,7 +59,7 @@ mcpp run -q -- --help
 mcpp run -q -- --version
 ```
 
-无参数、`help`、`-h` 和 `--help` 均显示帮助。`-V` 和 `--version` 显示版本，当前为 `ProtoLens (unreleased)`。
+无参数、`help`、`-h` 和 `--help` 均显示帮助。`version`、`-V` 和 `--version` 均输出 `ProtoLens v0.1.2`。
 
 全局选项 `-j N` 或 `--threads N` 设置所有任务共享的工作线程总数。也可写成 `-j8` 或 `--threads=8`。每次调用只能指定一次，取值为正整数。默认将逻辑处理器数乘以 0.9 后向下取整，至少使用 1 个工作线程。例如，32 个逻辑处理器默认使用 28 个工作线程。
 

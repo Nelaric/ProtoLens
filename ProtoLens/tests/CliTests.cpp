@@ -911,6 +911,7 @@ private:
         ExpectInvalidRegistration([] { const cli::CommandChain chain({}, ""); });
         ExpectInvalidRegistration([] { cli::CommandSpec spec({}); });
         ExpectInvalidRegistration([] { cli::CommandSpec spec({"help"}); });
+        ExpectInvalidRegistration([] { cli::CommandSpec spec({"version"}); });
         ExpectInvalidRegistration([] { cli::CommandSpec spec({"bad--name"}); });
         ExpectInvalidRegistration([] { cli::CommandSpec spec({"show"}, {}, 1, "unpaired"); });
         ExpectInvalidRegistration([] { cli::CommandSpec spec({"show"}, {}, 1, {}, [](cli::Tokens) { return true; }); });

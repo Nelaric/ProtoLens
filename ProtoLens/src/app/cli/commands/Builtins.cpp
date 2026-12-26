@@ -86,19 +86,42 @@ TerminalResult HelpCommand::HandleMatched(Tokens suffix, const CommandContext& c
 
 std::optional<Tokens> VersionCommand::Match(Tokens request, const CommandContext& context) const
 {
-    if (!context.Options().Version())
+    if (context.Options().Version())
     {
-        return std::nullopt;
+        return request;
     }
-    return request;
+    if (!request.empty() && request.front().kind == TokenKind::Word && request.front().raw == "version")
+    {
+        return request;
+    }
+    if (request.size() == 2 && request.front().raw == "help" && request.back().raw == "version")
+    {
+        return request;
+    }
+    return std::nullopt;
 }
 
 TerminalResult VersionCommand::HandleMatched(Tokens suffix, const CommandContext& context) const
 {
-    if (!suffix.empty())
+    GlobalOptions flags = context.Options();
+    const bool namedHelp =
+        !flags.Version() && suffix.size() == 2 && suffix.front().raw == "help" && suffix.back().raw == "version";
+    if (flags.Version() && !suffix.empty())
     {
         return Discarded{};
     }
-    return WritePage(context, "ProtoLens (unreleased)\n");
+    if (!flags.Version() && !namedHelp)
+    {
+        const std::optional<Tokens> rest = ArgumentBinder(suffix.subspan(1)).ReadGlobals(flags);
+        if (!rest || !rest->empty() || flags.Version())
+        {
+            return Discarded{};
+        }
+    }
+    if (namedHelp || flags.Help())
+    {
+        return HelpCommand("Show the program version.\n\nUsage\n  ProtoLens version\n").Show(context);
+    }
+    return WritePage(context, "ProtoLens v0.1.2\n");
 }
 } // namespace protolens::cli
