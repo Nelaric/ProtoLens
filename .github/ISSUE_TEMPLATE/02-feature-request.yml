@@ -1,0 +1,50 @@
+# Copyright (c) 2026 Nelaric Contributors
+name: Feature request | 功能建议
+description: Suggest a protocol analysis, CLI or developer workflow improvement. | 建议改进协议分析、命令行或开发流程。
+title: '[Proposal | 提案]: '
+body:
+  - type: markdown
+    attributes:
+      value: Search existing issues first. English and Chinese are welcome. Use synthetic examples. | 请先搜索已有 Issue。欢迎使用中文或英文。举例请使用合成数据。
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem and use case | 问题与使用场景
+      description: What are you trying to learn from the data or accomplish with the tool? What blocks you today? | 你想从数据中确认什么，或用工具完成什么操作？目前遇到了什么困难？
+      placeholder: I want to compare possible message boundaries across samples. | 我想对比多条样本中可能的消息边界。
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area | 涉及领域
+      options:
+        - Command line and help | 命令行与帮助
+        - Sample input and output | 样本输入与输出
+        - Message boundaries and fields | 消息边界与字段
+        - AI hypotheses and evidence | AI 假设与证据
+        - Build and tests | 构建与测试
+        - Other | 其他
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior | 建议的行为
+      description: Show a sample input and the expected result. Explain how to verify it. | 给出示例输入和期望结果，说明如何验证。
+    validations:
+      required: true
+  - type: textarea
+    id: boundaries
+    attributes:
+      label: Scope and boundaries | 范围与边界
+      description: Which cases should this cover? Which questions can stay open? | 希望覆盖哪些情况？哪些问题可以留待后续讨论？
+    validations:
+      required: false
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and references | 替代方案与参考资料
+      description: Share workarounds, tradeoffs or related issues. | 可补充现有做法、取舍或相关 Issue。
+    validations:
+      required: false

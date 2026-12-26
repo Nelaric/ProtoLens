@@ -85,15 +85,15 @@ private:
         }
 
         // Every attempt begins with the validated defaults.
-        auto values = schema_.Defaults();
+        TOptions values = schema_.Defaults();
         // Suffix flags extend only this request's accepted prefix.
-        auto flags = context.Options();
+        GlobalOptions flags = context.Options();
         if (!ArgumentBinder(suffix).Bind(schema_, values, flags))
         {
             return Discarded{};
         }
         // Publish the combined flags only after binding succeeds.
-        const auto bound = context.WithOptions(flags);
+        const CommandContext bound = context.WithOptions(flags);
         if (flags.Help())
         {
             return help_.Show(bound);

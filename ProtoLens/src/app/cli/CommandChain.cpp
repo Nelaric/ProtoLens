@@ -20,33 +20,34 @@ CommandChain::CommandChain(std::vector<std::unique_ptr<Command>> commands, std::
 {
     // Views remain stable because sorting moves only the owning pointers.
     std::set<std::pair<std::string_view, std::string_view>> identities;
-    for (const auto& node : commands_)
+    for (const std::unique_ptr<Command>& node : commands_)
     {
         if (!node || node->Spec().Depth() == 0)
         {
             throw std::invalid_argument("Expected an application command with a path");
         }
-        const auto& spec = node->Spec();
+        const CommandSpec& spec = node->Spec();
         if (!identities.emplace(spec.Name(), spec.Selector()).second)
         {
             throw std::invalid_argument("Duplicate command " + std::string(spec.Name()));
         }
     }
-    std::ranges::stable_sort(commands_, std::greater<>{}, [](const auto& node) { return node->Spec().Priority(); });
+    std::ranges::stable_sort(commands_, std::greater<>{},
+                             [](const std::unique_ptr<Command>& node) { return node->Spec().Priority(); });
 }
 
 CommandResult CommandChain::Dispatch(const ParsedInstruction& instruction, const CommandContext& context) const
 {
-    auto flags = context.Options();
-    const auto suffix = ArgumentBinder(instruction.Tokens()).ReadGlobals(flags);
+    GlobalOptions flags = context.Options();
+    const std::optional<Tokens> suffix = ArgumentBinder(instruction.Tokens()).ReadGlobals(flags);
     if (!suffix)
     {
         return Discarded{};
     }
 
-    auto request = *suffix;
-    const auto prefix = context.WithOptions(flags);
-    auto result = VersionCommand{}.TryHandle(request, prefix);
+    Tokens request = *suffix;
+    const CommandContext prefix = context.WithOptions(flags);
+    CommandResult result = VersionCommand{}.TryHandle(request, prefix);
     if (!std::holds_alternative<Pass>(result))
     {
         return result;
@@ -68,8 +69,8 @@ CommandResult CommandChain::Dispatch(const ParsedInstruction& instruction, const
             return Discarded{};
         }
     }
-    const auto invocation = context.WithOptions(flags);
-    for (const auto& node : commands_)
+    const CommandContext invocation = context.WithOptions(flags);
+    for (const std::unique_ptr<Command>& node : commands_)
     {
         if (exactHelp && node->Spec().Depth() != request.size())
         {

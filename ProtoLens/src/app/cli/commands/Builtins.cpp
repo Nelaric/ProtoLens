@@ -49,7 +49,7 @@ std::optional<Tokens> HelpCommand::Match(Tokens request, const CommandContext&) 
 
 TerminalResult HelpCommand::HandleMatched(Tokens suffix, const CommandContext& context) const
 {
-    const auto& options = context.Options();
+    const GlobalOptions& options = context.Options();
     if (suffix.empty() && !options.Help() && (options.Verbosity() || options.Quiet()))
     {
         return Discarded{};

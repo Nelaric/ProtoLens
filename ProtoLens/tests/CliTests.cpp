@@ -46,10 +46,11 @@ struct ExportOptions
 
     /**
      * @brief Bind export fields by member pointer.
+     * @tparam TFields Declaration type supplied by the schema.
      * @param fields Declaration surface for this fixture type.
      * @validation The schema checks spellings. The binder checks values.
      */
-    static void Describe(auto& fields)
+    template <class TFields> static void Describe(TFields& fields)
     {
         fields.Input("input", &ExportOptions::input);
         fields.Flag(cli::Option("text", 't'), &ExportOptions::text);
@@ -93,10 +94,11 @@ struct InspectOptions
     /**
      * @brief Register field conversions independently of cross-field
      * validation.
+     * @tparam TFields Declaration type supplied by the schema.
      * @param fields Declaration surface for this fixture type.
      * @validation The schema checks defaults and the binder checks values.
      */
-    static void Describe(auto& fields)
+    template <class TFields> static void Describe(TFields& fields)
     {
         fields.Input("input", &InspectOptions::input);
         fields.Integer(cli::Option("limit", 'n'), &InspectOptions::limit, {.minimum = 1});
@@ -370,7 +372,7 @@ private:
         // Exercise the same adapter used by main, including an empty argument.
         const char* argv[] = {"ProtoLens", "input file", "", nullptr};
         const protolens::application::ProcessArguments arguments(3, argv);
-        const auto views = arguments.View();
+        const std::span<const std::string_view> views = arguments.View();
         Check(views.size() == 2 && views[0] == "input file" && views[1].empty());
         Check(views[0].data() == argv[1] && views[1].data() == argv[2]);
         std::ostringstream out;
@@ -422,12 +424,12 @@ private:
      */
     static Response Invoke(const cli::CommandChain& chain, std::initializer_list<std::string_view> args)
     {
-        const auto tokens = cli::ArgumentParser(args).Parse();
+        const std::optional<cli::ParsedInstruction> tokens = cli::ArgumentParser(args).Parse();
         Check(tokens.has_value());
         std::ostringstream out;
         std::ostringstream err;
-        const auto result = chain.Dispatch(*tokens, cli::CommandContext(out, err));
-        if (const auto* handled = std::get_if<cli::Handled>(&result))
+        const cli::CommandResult result = chain.Dispatch(*tokens, cli::CommandContext(out, err));
+        if (const cli::Handled* handled = std::get_if<cli::Handled>(&result))
         {
             return {true, out.str(), err.str(), handled->error};
         }
@@ -456,9 +458,9 @@ private:
         using enum cli::TokenKind;
         const std::string_view args[] = {"inspect",  "a b", "-ty", "-oy",    "--limit",    "20", "--label=a=b",
                                          "--label=", "-",   "--",  "--help", "--=literal", "--"};
-        const auto parsed = cli::ArgumentParser(args).Parse();
+        const std::optional<cli::ParsedInstruction> parsed = cli::ArgumentParser(args).Parse();
         Check(parsed && parsed->Tokens().size() == std::size(args));
-        const auto tokens = parsed->Tokens();
+        const cli::Tokens tokens = parsed->Tokens();
         // Equal content alone would not detect an unintended copy of the launcher's character data.
         for (std::size_t i = 0; i < tokens.size(); ++i)
         {
@@ -557,7 +559,7 @@ private:
 
         // A malformed request may have written fields locally. The action must never see those writes.
         const int before = calls;
-        for (const auto value : {"0", "-1", "10abc", "2147483648", "", " 2"})
+        for (const char* const value : {"0", "-1", "10abc", "2147483648", "", " 2"})
         {
             Check(Invoke(chain, {"inspect", "a", "-n", value}) == discarded);
         }
@@ -593,26 +595,26 @@ private:
         Nodes nodes;
         // Register the shorter path first so only priority can make the child win.
         nodes.push_back(std::make_unique<InspectCommand>(parent));
-        auto child = std::make_unique<InspectSchemaCommand>(calls);
-        const auto& spec = child->Spec();
+        std::unique_ptr<InspectSchemaCommand> child = std::make_unique<InspectSchemaCommand>(calls);
+        const cli::CommandSpec& spec = child->Spec();
         Check(spec.Name() == "inspect schema" && spec.Depth() == 2 && spec.Priority() == 2);
         Check(spec.Description() == "Inspect the schema");
         nodes.push_back(std::move(child));
         static constexpr std::string_view page = "Usage\n  inspect <input>\n  inspect schema <input>\n";
         const cli::CommandChain chain(std::move(nodes), page);
-        const auto root = Invoke(chain, {});
+        const Response root = Invoke(chain, {});
         Check(root.handled && root.failure.empty() && root.output.contains("inspect schema"));
         Check(Invoke(chain, {"--help"}) == root && Invoke(chain, {"-h"}) == root);
         Check(Invoke(chain, {"help"}) == root);
         Check(root.output == page);
-        const auto local = Invoke(chain, {"help", "inspect"});
+        const Response local = Invoke(chain, {"help", "inspect"});
         Check(local == Invoke(chain, {"inspect", "-h"}));
         Check(local == Invoke(chain, {"inspect", "--help"}));
         Check(local.output == InspectCommand::helpText);
         Check(local.output.contains(std::format("schema  {}", spec.Description())));
         Check(Invoke(chain, {"inspect", "--offset=-101", "--help"}) == local);
         Check(Invoke(chain, {"inspect", "--limit=0", "--help"}) == discarded);
-        const auto help = Invoke(chain, {"inspect", "schema", "--help"});
+        const Response help = Invoke(chain, {"inspect", "schema", "--help"});
         Check(help.handled && help.failure.empty() && help.diagnostics.empty() &&
               help.output.contains("Inspect the schema"));
         Check(help.output.find("--limit") != std::string::npos && help.output.find("default 100") != std::string::npos);
@@ -629,7 +631,7 @@ private:
         Check(calls == 0 && parent.calls == 0);
         Check(Invoke(chain, {"inspect", "schema", "data"}) == Response{true, "data", ""});
         Check(calls == 1 && parent.calls == 0);
-        for (const auto name : {"schema", "--help", "-ty"})
+        for (const char* const name : {"schema", "--help", "-ty"})
         {
             Check(Invoke(chain, {"inspect", "--", name}) == silentSuccess);
             Check(parent.last.input == name);
@@ -652,9 +654,9 @@ private:
         const std::string_view accepted[] = {"show", "a"};
         const std::string_view invalid[] = {"show", "a", "-n0"};
         const std::string_view help[] = {"help", "show"};
-        const auto validRequest = cli::ArgumentParser(accepted).Parse();
-        const auto invalidRequest = cli::ArgumentParser(invalid).Parse();
-        const auto helpRequest = cli::ArgumentParser(help).Parse();
+        const std::optional<cli::ParsedInstruction> validRequest = cli::ArgumentParser(accepted).Parse();
+        const std::optional<cli::ParsedInstruction> invalidRequest = cli::ArgumentParser(invalid).Parse();
+        const std::optional<cli::ParsedInstruction> helpRequest = cli::ArgumentParser(help).Parse();
         Check(validRequest && invalidRequest && helpRequest);
         std::ostringstream out;
         std::ostringstream err;
@@ -669,7 +671,7 @@ private:
             nodes.push_back(std::make_unique<ShowCommand>("D", 2, true, trace));
             const cli::CommandChain chain(std::move(nodes), "Commands\n  show\n");
             trace.expected = validRequest->Tokens().subspan(1);
-            const auto failure = chain.Dispatch(*validRequest, context);
+            const cli::CommandResult failure = chain.Dispatch(*validRequest, context);
             Check(std::get<cli::Handled>(failure).error == "Read failed");
             Check(trace.events == "ABC!" && trace.shared);
 
@@ -717,7 +719,7 @@ private:
         /// The short name of this local switch is already globally reserved.
         bool flag = false;
         /// Request a conflicting short form for an otherwise valid name.
-        static void Describe(auto& fields)
+        template <class TFields> static void Describe(TFields& fields)
         {
             fields.Flag(cli::Option("local", 'v'), &Conflict::flag);
         }
@@ -729,7 +731,7 @@ private:
         /// Below the declared inclusive minimum.
         int limit = 0;
         /// Reject this default during construction of the schema.
-        static void Describe(auto& fields)
+        template <class TFields> static void Describe(TFields& fields)
         {
             fields.Integer(cli::Option("limit"), &InvalidDefault::limit, {.minimum = 1});
         }
@@ -741,12 +743,32 @@ private:
         /// The default is present so only the duplicate label is invalid.
         Format format = Format::Text;
         /// Deliberately map one label to two distinct values.
-        static void Describe(auto& fields)
+        template <class TFields> static void Describe(TFields& fields)
         {
             fields.Choice(cli::Option("format"), &InvalidChoice::format,
                           {{"same", Format::Text}, {"same", Format::Json}});
         }
     };
+
+    /**
+     * @brief Require registration to reject a malformed declaration.
+     * @tparam TRegister Callable that attempts registration.
+     * @param registerCommand Registration attempt to run once.
+     * @throws std::runtime_error If the declaration is accepted.
+     * @throws std::exception Unexpected exceptions reach the test runner.
+     */
+    template <class TRegister> static void ExpectInvalidRegistration(TRegister registerCommand)
+    {
+        try
+        {
+            registerCommand();
+        }
+        catch (const std::invalid_argument&)
+        {
+            return;
+        }
+        throw std::runtime_error("Invalid registration was accepted");
+    }
 
     /**
      * @brief Check registration failures separately from user input errors.
@@ -762,22 +784,8 @@ private:
         static_assert(std::has_virtual_destructor_v<cli::Command>);
         static_assert(!std::is_copy_constructible_v<cli::CommandChain>);
         static_assert(!std::is_copy_constructible_v<protolens::application::Application>);
-        // Only the specified configuration exception satisfies the expectation. Other exceptions
-        // must reach the test runner rather than masquerading as a successful rejection.
-        const auto invalid = [](auto registerCommand)
-        {
-            try
-            {
-                registerCommand();
-            }
-            catch (const std::invalid_argument&)
-            {
-                return;
-            }
-            throw std::runtime_error("Invalid registration was accepted");
-        };
         Trace trace;
-        invalid(
+        ExpectInvalidRegistration(
             [&]
             {
                 Nodes nodes;
@@ -786,16 +794,16 @@ private:
                 const cli::CommandChain chain(std::move(nodes));
             });
         Check(trace.destroyed == 2);
-        invalid([] { const cli::CommandChain chain(Nodes(1)); });
-        invalid([] { const cli::CommandChain chain({}, ""); });
-        invalid([] { cli::CommandSpec spec({}); });
-        invalid([] { cli::CommandSpec spec({"help"}); });
-        invalid([] { cli::CommandSpec spec({"bad--name"}); });
-        invalid([] { cli::CommandSpec spec({"show"}, {}, 1, "unpaired"); });
-        invalid([] { cli::CommandSpec spec({"show"}, {}, 1, {}, [](cli::Tokens) { return true; }); });
-        invalid([] { cli::ParameterSchema<Conflict> schema; });
-        invalid([] { cli::ParameterSchema<InvalidDefault> schema; });
-        invalid([] { cli::ParameterSchema<InvalidChoice> schema; });
+        ExpectInvalidRegistration([] { const cli::CommandChain chain(Nodes(1)); });
+        ExpectInvalidRegistration([] { const cli::CommandChain chain({}, ""); });
+        ExpectInvalidRegistration([] { cli::CommandSpec spec({}); });
+        ExpectInvalidRegistration([] { cli::CommandSpec spec({"help"}); });
+        ExpectInvalidRegistration([] { cli::CommandSpec spec({"bad--name"}); });
+        ExpectInvalidRegistration([] { cli::CommandSpec spec({"show"}, {}, 1, "unpaired"); });
+        ExpectInvalidRegistration([] { cli::CommandSpec spec({"show"}, {}, 1, {}, [](cli::Tokens) { return true; }); });
+        ExpectInvalidRegistration([] { cli::ParameterSchema<Conflict> schema; });
+        ExpectInvalidRegistration([] { cli::ParameterSchema<InvalidDefault> schema; });
+        ExpectInvalidRegistration([] { cli::ParameterSchema<InvalidChoice> schema; });
         const cli::CommandChain empty;
         Check(Invoke(empty, {"unknown", "--help"}) == discarded);
         Check(Invoke(empty, {"--help", "--version"}) == discarded);

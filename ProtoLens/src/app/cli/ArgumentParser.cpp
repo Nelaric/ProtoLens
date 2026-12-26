@@ -32,7 +32,7 @@ std::optional<ParsedInstruction> ArgumentParser::Parse() const
     // Literal mode lasts to the end of this invocation. A second separator is data.
     bool literal = false;
 
-    for (const auto arg : args_)
+    for (const std::string_view arg : args_)
     {
         if (literal)
         {
@@ -46,8 +46,8 @@ std::optional<ParsedInstruction> ArgumentParser::Parse() const
         else if (arg.starts_with("--"))
         {
             // Split only once so later equals signs and an explicitly empty value survive binding.
-            const auto body = arg.substr(2);
-            const auto split = body.find('=');
+            const std::string_view body = arg.substr(2);
+            const std::size_t split = body.find('=');
             if (split == 0)
             {
                 return std::nullopt;

@@ -31,7 +31,7 @@ public:
 
         const protolens::tests::ProcessRunner runner(executable);
         // Compare aliases byte for byte, including the platform's line endings.
-        const auto root = runner.Run({});
+        const protolens::tests::ProcessResult root = runner.Run({});
         if (root.code != 0 || !root.err.empty() || !root.out.contains("Usage") || !root.out.contains("Global options"))
         {
             std::print(std::cerr, "Invalid root help, exit {}\nstdout=[{}]\nstderr=[{}]\n", root.code, root.out,
@@ -39,7 +39,7 @@ public:
             return 1;
         }
 
-        const auto version = runner.Run(std::array{"--version"});
+        const protolens::tests::ProcessResult version = runner.Run(std::array{"--version"});
         if (version.code != 0 || !version.err.empty() || !version.out.contains("ProtoLens (unreleased)"))
         {
             std::print(std::cerr, "Invalid version, exit {}\nstdout=[{}]\nstderr=[{}]\n", version.code, version.out,
@@ -55,7 +55,7 @@ public:
             {{"--", "--help"}, 2, ""},
         };
 
-        for (const auto& request : cases)
+        for (const Invocation& request : cases)
         {
             const auto [code, out, err] = runner.Run(request.arguments);
             if (code != request.exitCode || !err.empty() || out != request.output)

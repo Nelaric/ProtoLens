@@ -29,6 +29,12 @@ ProtoLens 是一款面向未知二进制网络协议的 AI 辅助逆向分析工
 
 ProtoLens 处于早期开发阶段，尚未发布。上面的例子用于说明分析思路，协议推断功能仍在开发中。
 
+## 参与贡献
+
+提交改动前请阅读[贡献指南](CONTRIBUTING.zh-CN.md)、[开发指南](Docs/Development.zh-CN.md)和[编码规范](Docs/CodingStandards/README.zh-CN.md)。报告缺陷、建议功能或反馈文档问题时，可在 [Issue 表单](https://github.com/Nelaric/ProtoLens/issues/new/choose)中选择对应类型。
+
+贡献指南、编码规范和 GitHub 模板改编自 [UnrealModFramework](https://github.com/Nelaric/UnrealModFramework/tree/772a40106563fe0ffc192035c54fe616b866bb7d)。
+
 ## 许可证
 
 ProtoLens 采用 [MIT 许可证](LICENSE)。
