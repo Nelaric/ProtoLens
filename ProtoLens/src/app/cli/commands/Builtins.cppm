@@ -21,7 +21,7 @@ export namespace protolens::cli
 class HelpCommand final : public Command
 {
 public:
-    /// Root page for a registry containing only the built-in commands.
+    /// Root page for the production registry.
     static constexpr std::string_view RootText = R"(ProtoLens
 
 Usage
@@ -30,13 +30,15 @@ Usage
   ProtoLens --version
 
 Commands
-  help  Show program or command help
+  help     Show program or command help
+  inspect  Find candidate record lengths and alignments in a binary file
 
 Global options
   -h, --help  Show help without running the command
   -V, --version  Show the program version
   -v, --verbose  Increase diagnostic detail (repeatable)
   -q, --quiet  Suppress optional diagnostics
+  -j, --threads <count>  Worker threads (default 90% of logical processors, rounded down, minimum 1)
 )";
 
     /**
@@ -53,7 +55,7 @@ Global options
      * @param context Result channel of the current invocation.
      * @pre The caller has accepted the request and checked supplied options.
      * @return Handled without running an application action.
-     * @failure The application observes any stream error or exception.
+     * @failure A failed write returns OutputFailed. Exceptions propagate.
      */
     [[nodiscard]] Handled Show(const CommandContext& context) const;
 
@@ -62,7 +64,7 @@ private:
      * @brief Accept empty requests and root help aliases.
      * @param request Tokens following the leading global flags.
      * @param context Invocation state, unused until the handler runs.
-     * @validation Accept only the exact aliases of the root page.
+     * @validation Recognize root aliases and the help option suffix.
      * @return An engaged span for root help. Named paths pass to the chain.
      */
     [[nodiscard]] std::optional<Tokens> Match(Tokens request, const CommandContext& context) const override;
@@ -71,7 +73,8 @@ private:
      * @brief Distinguish an empty invocation from flags missing a target.
      * @param suffix Matched root request.
      * @param context Prefix flags and caller's streams.
-     * @validation Verbose or quiet alone still requires a command.
+     * @validation Bind trailing global options through ArgumentBinder.
+     * A thread count or diagnostics alone still require a command.
      * @return Discarded for incomplete input, otherwise the result of Show.
      */
     [[nodiscard]] TerminalResult HandleMatched(Tokens suffix, const CommandContext& context) const override;
@@ -97,7 +100,7 @@ private:
      * @param suffix Remaining arguments after the version flag.
      * @param context Borrowed output channel.
      * @validation Rejects any trailing tokens before writing.
-     * @return Discarded on trailing input, otherwise Handled.
+     * @return Discarded on trailing input, otherwise the write outcome.
      */
     [[nodiscard]] TerminalResult HandleMatched(Tokens suffix, const CommandContext& context) const override;
 };

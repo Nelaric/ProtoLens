@@ -127,20 +127,12 @@ public:
             Add(std::move(option), Kind::Integer,
                 [member, range](TOptions& values, std::string_view text)
                 {
-                    if (text.empty())
+                    const std::optional<int> parsed = range.Parse(text);
+                    if (!parsed)
                     {
                         return false;
                     }
-                    // A valid prefix must not overwrite the field if trailing text remains.
-                    int parsed{};
-                    // A complete conversion must end exactly at the view boundary.
-                    const char* const end = text.data() + text.size();
-                    const auto [next, error] = std::from_chars(text.data(), end, parsed);
-                    if (error != std::errc{} || next != end || !range.Contains(parsed))
-                    {
-                        return false;
-                    }
-                    values.*member = parsed;
+                    values.*member = *parsed;
                     return true;
                 });
         }
@@ -350,7 +342,7 @@ private:
      */
     void Validate() const
     {
-        // Both spellings of a global flag are reserved in every scope.
+        // Both spellings of a global option are reserved in every scope.
         std::set<std::string_view> names;
         // Zero represents no short form and never occupies an alias slot.
         std::set<char> aliases;
@@ -391,7 +383,7 @@ private:
 
 /**
  * @brief Consume one token span with fresh per-binding cursor state.
- * @details A prefix pass accepts only global flags. A suffix pass binds
+ * @details A prefix pass accepts only global options. A suffix pass binds
  * globals and local fields together. Neither pass modifies the
  * instruction.
  * @invariant Use one binder for one pass. Discard partial state on
@@ -408,8 +400,8 @@ public:
     explicit ArgumentBinder(std::span<const Token> tokens);
 
     /**
-     * @brief Consume global flags preceding the command path.
-     * @param[in,out] globals Working copy of the invocation flags.
+     * @brief Consume leading global options until reaching a non-option.
+     * @param[in,out] globals Working copy of the invocation options.
      * @validation Checks spelling, scope and conflicts with GlobalOptions.
      * @return A suffix starting at the first non-option, possibly empty, or
      * std::nullopt for an invalid prefix.
@@ -486,6 +478,19 @@ private:
     [[nodiscard]] std::optional<std::string_view> TakeValue(std::optional<std::string_view> attached, bool numeric);
 
     /**
+     * @brief Bind one global option before or after the command path.
+     * @param alias Canonical letter of the matched global option.
+     * @param token Original option, including any inline long value.
+     * @param[in,out] letters Unconsumed part of a short option group.
+     * @param root Whether the option precedes the command.
+     * @param[in,out] globals Settings shared by both binding phases.
+     * @validation GlobalOptions checks switch scope and thread count.
+     * @return False if the option or its value is invalid.
+     */
+    [[nodiscard]] bool BindGlobal(char alias, const Token& token, std::string_view& letters, bool root,
+                                  GlobalOptions& globals);
+
+    /**
      * @brief Resolve one long name or a short group from left to right.
      * @tparam TOptions Type of the local fields.
      * @param token An option consumed from this cursor.
@@ -523,14 +528,13 @@ private:
             const std::span<const Option>::iterator global = std::ranges::find_if(flags, matches);
             if (global != flags.end())
             {
-                if (token.inlineValue || !globals.Apply(global->Alias(), false))
+                if (!BindGlobal(global->Alias(), token, letters, false, globals))
                 {
                     return false;
                 }
                 continue;
             }
 
-            // Only a local option can take an attached or separate value.
             const typename std::vector<Field>::const_iterator field =
                 std::ranges::find_if(fields, matches, &Field::option);
             if (field == fields.end())

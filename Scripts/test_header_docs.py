@@ -33,6 +33,17 @@ private:
         documented = source.replace("    void Log", "    /// Log one message.\n    void Log")
         self.assertEqual(undocumented_first_public_methods(documented), [])
 
+    def test_variadic_template_preserves_method_documentation(self):
+        source = """class Plan {
+public:
+    template <class TTask, class... TArgs>
+    Handle Emplace(TArgs&&... args);
+};
+"""
+        self.assertEqual(undocumented_first_public_methods(source), [(4, "Emplace")])
+        documented = source.replace("    template", "    /// Add one task.\n    template")
+        self.assertEqual(undocumented_first_public_methods(documented), [])
+
     def test_new_header_requires_file_and_brief(self):
         source = "#pragma once\n"
         findings = changed_source_findings(Header(HEADER, None, "", source))

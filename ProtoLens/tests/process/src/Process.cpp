@@ -58,6 +58,8 @@ ProcessResult ProcessRunner::Run(std::span<const char* const> arguments) const
 
     reproc_options options{};
     options.deadline = 10'000;
+    // reproc inherits stderr by default, bypassing the error sink.
+    options.redirect.err.type = REPROC_REDIRECT_PIPE;
     ProcessResult result{};
     result.code = reproc_run_ex(argv.data(), options, {Capture, &result.out}, {Capture, &result.err});
     if (result.code < 0)

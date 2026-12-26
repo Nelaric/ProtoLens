@@ -9,6 +9,7 @@
 export module protolens.cli.typed_command;
 
 import std;
+import protolens.core.result;
 import protolens.cli.command;
 import protolens.cli.parameters;
 import protolens.cli.binding;
@@ -46,11 +47,11 @@ protected:
      * @param context Accepted flags and caller-owned streams.
      * @pre The command owns this request and help has been ruled out.
      * @assumes The binder and optional IsValid have checked the fields.
-     * @return Handled, with an owned error message on failure.
+     * @return Completion or an owned error for the application to report.
      * @failure Do not retain borrowed objects or retry another command.
      * @sideeffects May write results, emit diagnostics and use resources.
      */
-    [[nodiscard]] virtual Handled Execute(const TOptions& options, const CommandContext& context) const = 0;
+    [[nodiscard]] virtual Result<void> Execute(const TOptions& options, const CommandContext& context) const = 0;
 
 private:
     /**
@@ -105,7 +106,7 @@ private:
                 return Discarded{};
             }
         }
-        return Execute(values, bound);
+        return Handled{Execute(values, bound)};
     }
 
     /// Rules and defaults validated once when constructing this command.

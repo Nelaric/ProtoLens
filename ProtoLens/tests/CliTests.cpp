@@ -8,6 +8,8 @@
  * example commands exercise the parser and command chain directly.
  */
 import std;
+import protolens.core.result;
+import protolens.analysis.engine;
 import protolens.application;
 // The fixture instantiates these types and must track their defining modules.
 import protolens.cli.argument_parser;
@@ -17,12 +19,48 @@ import protolens.cli.command;
 import protolens.cli.typed_command;
 import protolens.cli.command_chain;
 
+namespace protolens
+{
+/// Simulated inspection failure after the input buffer has expired.
+struct ReadFailed
+{
+    std::uint32_t offset;
+    std::uint32_t required;
+    std::uint32_t available;
+};
+
+/// Test-only CLI code distinct from the built-in output failure.
+template <> struct ErrorTraits<ReadFailed>
+{
+    static constexpr ErrorId Id{ErrorDomain::Cli, 2};
+
+    static constexpr Error::Context Encode(ReadFailed detail) noexcept
+    {
+        return {detail.offset, detail.required, detail.available};
+    }
+
+    static constexpr ReadFailed Decode(const Error::Context& words) noexcept
+    {
+        return {words[0], words[1], words[2]};
+    }
+};
+} // namespace protolens
+
 /**
  * @brief Private fixtures and scenarios for this test executable. Their
  * command names and simulated actions never enter the production registry.
  */
 namespace
 {
+using protolens::Error;
+using protolens::ReadFailed;
+using protolens::Result;
+using protolens::analysis::AnalysisEngine;
+
+static_assert(Result<int>{42}.value() == 42);
+static_assert(Error::From(ReadFailed{0, 1, 0}).As<ReadFailed>()->offset == 0);
+static_assert(Error::From(protolens::cli::OutputFailed{}).As<protolens::cli::OutputFailed>().has_value());
+
 /// Local shorthand for the public command and binding interfaces under test.
 namespace cli = protolens::cli;
 /// The scenario transfers all selected nodes to its local chain.
@@ -152,7 +190,7 @@ private:
     static constexpr std::string_view helpText = "Export a file\nUsage\n  export <input> [-t] [-y] [-o path]\n";
 
     /// Save the accepted paths and flags for assertions after dispatch.
-    cli::Handled Execute(const ExportOptions& options, const cli::CommandContext& context) const override
+    Result<void> Execute(const ExportOptions& options, const cli::CommandContext& context) const override
     {
         ++record_.calls;
         record_.last = options;
@@ -186,7 +224,7 @@ public:
 
 private:
     /// Copy only accepted values so rejected requests leave no trace.
-    cli::Handled Execute(const InspectOptions& options, const cli::CommandContext& context) const override
+    Result<void> Execute(const InspectOptions& options, const cli::CommandContext& context) const override
     {
         ++record_.calls;
         record_.last = options;
@@ -219,7 +257,7 @@ private:
         "  --offset <integer>\n  --label <text>\n  --tag <text>\n";
 
     /// Echo the operand to distinguish child execution from parent binding.
-    cli::Handled Execute(const InspectOptions& options, const cli::CommandContext& context) const override
+    Result<void> Execute(const InspectOptions& options, const cli::CommandContext& context) const override
     {
         ++calls_;
         context.Output() << options.input.string();
@@ -276,10 +314,10 @@ public:
 
 private:
     /// Fail after accepting the request to expose any attempted retry.
-    cli::Handled Execute(const InspectOptions&, const cli::CommandContext&) const override
+    Result<void> Execute(const InspectOptions&, const cli::CommandContext&) const override
     {
         trace_.events += '!';
-        return {"Read failed"};
+        return std::unexpected(Error::From(ReadFailed{42, 8, 3}));
     }
 
     /// Outlives every node and its captured selector.
@@ -297,16 +335,32 @@ public:
 
 private:
     /// Emit optional diagnostics and return the simulated error separately.
-    cli::Handled Execute(const InspectOptions& options, const cli::CommandContext& context) const override
+    Result<void> Execute(const InspectOptions& options, const cli::CommandContext& context) const override
     {
         context.Log("Reading", 0);
         context.Log("Details");
         context.Log("Trace", 2);
         if (options.input == "missing")
         {
-            return {"Cannot read input"};
+            return std::unexpected(Error::From(ReadFailed{0, 1, 0}));
         }
         context.Output() << "Result";
+        return {};
+    }
+};
+
+/// Exercise the lazy engine from a bound command without protocol data.
+class WorkersCommand final : public cli::TypedCommand<InspectOptions>
+{
+public:
+    WorkersCommand() : TypedCommand(cli::CommandSpec({"workers"}), "Worker probe\n")
+    {
+    }
+
+private:
+    Result<void> Execute(const InspectOptions&, const cli::CommandContext& context) const override
+    {
+        context.Output() << context.Engine().ThreadCount();
         return {};
     }
 };
@@ -325,6 +379,7 @@ public:
         try
         {
             ApplicationEntry();
+            GlobalThreads();
             Parser();
             ShortOptions();
             TypedBinding();
@@ -388,11 +443,15 @@ private:
 
         out.setstate(std::ios::badbit);
         Check(application.Run(help) == 1);
+        Check(err.str() == "cli.output_failed: Cannot write command output\n");
+        out.clear();
+        Check(application.Run(help) == 0);
+        Check(err.str() == "cli.output_failed: Cannot write command output\n");
     }
 
     /**
      * @brief Observe a CLI component's result before application error
-     * reporting. Keep the action's failure text separate from optional
+     * reporting. Keep the action's structured error separate from optional
      * diagnostics.
      */
     struct Response
@@ -404,7 +463,7 @@ private:
         /// Text sent directly to the diagnostic stream by the command.
         std::string diagnostics;
         /// Error returned to the caller by a failed action.
-        std::string failure{};
+        std::optional<protolens::ErrorId> failure{};
 
         /**
          * @brief Compare the outcome and both channels, including whitespace.
@@ -424,14 +483,27 @@ private:
      */
     static Response Invoke(const cli::CommandChain& chain, std::initializer_list<std::string_view> args)
     {
+        std::optional<AnalysisEngine> engine;
+        return Invoke(chain, args, engine);
+    }
+
+    /// Share the same worker pool across sequential invocations.
+    static Response Invoke(const cli::CommandChain& chain, std::initializer_list<std::string_view> args,
+                           std::optional<AnalysisEngine>& engine)
+    {
         const std::optional<cli::ParsedInstruction> tokens = cli::ArgumentParser(args).Parse();
         Check(tokens.has_value());
         std::ostringstream out;
         std::ostringstream err;
-        const cli::CommandResult result = chain.Dispatch(*tokens, cli::CommandContext(out, err));
+        const cli::CommandResult result = chain.Dispatch(*tokens, cli::CommandContext(out, err, engine));
         if (const cli::Handled* handled = std::get_if<cli::Handled>(&result))
         {
-            return {true, out.str(), err.str(), handled->error};
+            Response response{true, out.str(), err.str()};
+            if (!handled->result)
+            {
+                response.failure = handled->result.error().Id();
+            }
+            return response;
         }
         Check(std::holds_alternative<cli::Discarded>(result));
         return {false, out.str(), err.str()};
@@ -444,6 +516,41 @@ private:
     inline static const Response discarded{false, {}, {}};
     /// A recording action can succeed without writing to either stream.
     inline static const Response silentSuccess{true, {}, {}};
+
+    /// Global spelling, scope, defaults and lazy execution use one binding.
+    static void GlobalThreads()
+    {
+        std::optional<AnalysisEngine> engine;
+        Recording<InspectOptions> recording;
+        Nodes nodes;
+        nodes.push_back(std::make_unique<WorkersCommand>());
+        nodes.push_back(std::make_unique<InspectCommand>(recording));
+        const cli::CommandChain chain(std::move(nodes));
+
+        Check(Invoke(chain, {"--threads=2", "--help"}, engine).output.contains("--threads"));
+        Check(Invoke(chain, {"workers", "-j2", "-h"}, engine).output == "Worker probe\n");
+        Check(Invoke(chain, {"-j", "2", "--version"}, engine).handled);
+        Check(Invoke(chain, {"--threads", "2", "workers", "a", "-j2"}, engine) == discarded);
+        Check(Invoke(chain, {"workers", "a", "--threads=", "-h"}, engine) == discarded);
+        Check(Invoke(chain, {"workers", "a", "-j0"}, engine) == discarded);
+        Check(Invoke(chain, {"workers", "a", "-j2v"}, engine) == discarded);
+        Check(Invoke(chain, {"workers", "a", "--threads", "-2"}, engine) == discarded);
+        Check(Invoke(chain, {"workers", "a", "-j"}, engine) == discarded);
+        Check(Invoke(chain, {"workers", "-j1", "--threads=2", "a"}, engine) == discarded);
+        Check(Invoke(chain, {"-vj3", "inspect", "a"}, engine) == silentSuccess);
+        Check(recording.last.input == "a" && recording.flags.ThreadCount() == 3 && recording.flags.Verbosity() == 1);
+        Check(Invoke(chain, {"inspect", "--", "-j3"}, engine) == silentSuccess);
+        Check(recording.last.input == "-j3" && !recording.flags.ThreadCount());
+        Check(!engine);
+
+        Check(Invoke(chain, {"--threads", "1", "workers", "a"}, engine).output == "1");
+        Check(engine && engine->ThreadCount() == 1);
+        Check(Invoke(chain, {"workers", "a", "-j", "2"}, engine).output == "2");
+        Check(Invoke(chain, {"workers", "a", "--threads=2"}, engine).output == "2");
+        Check(Invoke(chain, {"workers", "a", "--threads=0"}, engine) == discarded);
+        Check(engine->ThreadCount() == 2);
+        Check(Invoke(chain, {"workers", "a"}, engine).output == std::to_string(AnalysisEngine::DefaultThreadCount()));
+    }
 
     /**
      * @brief Verify that syntax classification preserves token boundaries and
@@ -603,7 +710,7 @@ private:
         static constexpr std::string_view page = "Usage\n  inspect <input>\n  inspect schema <input>\n";
         const cli::CommandChain chain(std::move(nodes), page);
         const Response root = Invoke(chain, {});
-        Check(root.handled && root.failure.empty() && root.output.contains("inspect schema"));
+        Check(root.handled && !root.failure && root.output.contains("inspect schema"));
         Check(Invoke(chain, {"--help"}) == root && Invoke(chain, {"-h"}) == root);
         Check(Invoke(chain, {"help"}) == root);
         Check(root.output == page);
@@ -615,8 +722,7 @@ private:
         Check(Invoke(chain, {"inspect", "--offset=-101", "--help"}) == local);
         Check(Invoke(chain, {"inspect", "--limit=0", "--help"}) == discarded);
         const Response help = Invoke(chain, {"inspect", "schema", "--help"});
-        Check(help.handled && help.failure.empty() && help.diagnostics.empty() &&
-              help.output.contains("Inspect the schema"));
+        Check(help.handled && !help.failure && help.diagnostics.empty() && help.output.contains("Inspect the schema"));
         Check(help.output.find("--limit") != std::string::npos && help.output.find("default 100") != std::string::npos);
         Check(help.output.find("text|json") != std::string::npos);
         Check(Invoke(chain, {"help", "inspect", "schema"}) == help);
@@ -660,7 +766,8 @@ private:
         Check(validRequest && invalidRequest && helpRequest);
         std::ostringstream out;
         std::ostringstream err;
-        const cli::CommandContext context(out, err);
+        std::optional<AnalysisEngine> engine;
+        const cli::CommandContext context(out, err, engine);
         Trace trace;
         {
             Nodes nodes;
@@ -672,7 +779,12 @@ private:
             const cli::CommandChain chain(std::move(nodes), "Commands\n  show\n");
             trace.expected = validRequest->Tokens().subspan(1);
             const cli::CommandResult failure = chain.Dispatch(*validRequest, context);
-            Check(std::get<cli::Handled>(failure).error == "Read failed");
+            const Result<void>& execution = std::get<cli::Handled>(failure).result;
+            Check(!execution);
+            const Error copy = execution.error();
+            Check(!copy.As<cli::OutputFailed>());
+            const std::optional<ReadFailed> detail = copy.As<ReadFailed>();
+            Check(detail && detail->offset == 42 && detail->required == 8 && detail->available == 3);
             Check(trace.events == "ABC!" && trace.shared);
 
             trace.expected = invalidRequest->Tokens().subspan(1);
@@ -684,7 +796,7 @@ private:
             // Explicit help uses the same selector order and an empty suffix.
             trace.expected = helpRequest->Tokens().subspan(2);
             trace.events.clear();
-            Check(std::get<cli::Handled>(chain.Dispatch(*helpRequest, context)).error.empty());
+            Check(std::get<cli::Handled>(chain.Dispatch(*helpRequest, context)).result.has_value());
             Check(trace.events == "ABC" && trace.shared);
             Check(out.str() == "Show an input\n" && err.str().empty());
             Check(trace.destroyed == 0);
@@ -694,7 +806,7 @@ private:
 
     /**
      * @brief Verify the separation of optional diagnostics and action errors.
-     * @validation Check both streams and the returned failure text, including
+     * @validation Check both streams and the returned error identity, including
      * for quiet and rejected requests.
      * @throws std::runtime_error If an optional log leaks through or a real
      * failure is suppressed.
@@ -709,7 +821,8 @@ private:
         Check(Invoke(chain, {"-v", "inspect", "--verbose", "file"}) ==
               Response{true, "Result", "Reading\nDetails\nTrace\n"});
         Check(Invoke(chain, {"inspect", "file", "-q"}) == Response{true, "Result", ""});
-        Check(Invoke(chain, {"--quiet", "inspect", "missing"}) == Response{true, "", "", "Cannot read input"});
+        Check(Invoke(chain, {"--quiet", "inspect", "missing"}) ==
+              Response{true, "", "", protolens::ErrorTraits<ReadFailed>::Id});
         Check(Invoke(chain, {"--verbose", "inspect", "--unknown"}) == discarded);
     }
 

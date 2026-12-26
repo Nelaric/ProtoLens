@@ -25,6 +25,6 @@ Validate lengths before slicing. For a buffer of size `size`, first establish `o
 
 ## Failure and tests
 
-[CommandChain](../../ProtoLens/src/app/cli/CommandChain.cpp) advances only on `Pass`, preserving the request for the next handler. Once matched, binding failure ends the request with `Discarded`. A `Handled` error owns its message and ends dispatch even after partial output. [Application::Run](../../ProtoLens/src/app/Application.cpp) maps success to 0, execution or stream failure to 1, and invalid instructions to 2. Test the exit code, both streams and whether another action ran. Include a second invocation to expose leaked state.
+[CommandChain](../../ProtoLens/src/app/cli/CommandChain.cpp) advances only on `Pass`, preserving the request for the next handler. Once matched, binding failure ends the request with `Discarded`. `Handled` owns a `Result<void>` and ends dispatch even after partial output. The application reports execution failures once. [Application::Run](../../ProtoLens/src/app/Application.cpp) maps success to 0, execution or stream failure to 1, and invalid instructions to 2. Test the exit code, both streams and whether another action ran. Include a second invocation to expose leaked state.
 
 [Interface documentation](HeaderDocumentation.md) · [Coding standards](README.md)

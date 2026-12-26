@@ -9,6 +9,7 @@
 export module protolens.application;
 
 import std;
+import protolens.analysis.engine;
 
 /**
  * @brief Own the lifetime of one console application and its invocations.
@@ -95,5 +96,7 @@ private:
     std::ostream& out_;
     /// Borrowed destination for diagnostics and terminal errors.
     std::ostream& err_;
+    /// Commands share workers across calls without retaining any tasks.
+    mutable std::optional<analysis::AnalysisEngine> engine_;
 };
 } // namespace protolens::application

@@ -55,6 +55,10 @@ mcpp run -q -- --version
 
 无参数、`help`、`-h` 和 `--help` 均显示帮助。`-V` 和 `--version` 显示版本，当前为 `ProtoLens (unreleased)`。
 
+全局选项 `-j N` 或 `--threads N` 设置所有任务共享的工作线程总数。也可写成 `-j8` 或 `--threads=8`。每次调用只能指定一次，取值为正整数。默认将逻辑处理器数乘以 0.9 后向下取整，至少使用 1 个工作线程。例如，32 个逻辑处理器默认使用 28 个工作线程。
+
+可以用 `mcpp run -q -- --threads 8 --help` 检查参数。帮助和版本命令只校验选项，不启动工作线程。目前尚未注册具体分析任务。
+
 成功时退出码为 `0`，命令执行失败时为 `1`。无效指令静默返回 `2`，不写入标准输出或标准错误。
 
 `inspect`、`inspect schema`、`export` 和 `show` 只在测试中登记。新增命令时可参阅[命令注册测试](ProtoLens/tests/CliTests.cpp)。
@@ -66,6 +70,16 @@ mcpp run -q -- --version
 命名模块使用 `.cppm` 声明接口，模板和内联函数的定义保留在接口中。需要独立实现时使用同名 `.cpp` 文件。
 
 [main.cpp](ProtoLens/src/main.cpp) 用 `ProcessArguments` 跳过程序名，构造 `protolens::application::Application` 并调用唯一的 `Run(args)`。[Application.cpp](ProtoLens/src/app/Application.cpp) 解析参数，调用 [CommandChain](ProtoLens/src/app/cli/CommandChain.cpp) 分派命令，并返回退出码。[Cli.cppm](ProtoLens/src/app/cli/Cli.cppm) 汇总 CLI 模块的公开接口。
+
+### 任务执行
+
+使用 `import protolens.analysis;` 导入[任务执行接口](ProtoLens/src/analysis/AnalysisEngine.cppm)。业务任务继承 [`protolens::Task`](ProtoLens/src/core/Task.cppm)，在 `Execute` 中执行计算并返回 `Result<void>`。耗时操作应在分块之间检查停止请求。
+
+1. 用 `TaskPlan::AddTask` 或 `EmplaceTask` 添加任务。将前置任务返回的 `TaskHandle` 传给后续任务，句柄只在原计划中有效。
+2. 在命令执行阶段调用 `context.Engine().Submit(std::move(plan))`，取得独立的 `AnalysisSession`。可以连续提交多个计划，再分别等待结果。应用首次需要执行任务时创建线程池，后续调用在线程数相同时复用它。
+3. 在调用线程上用 `std::move(session).Get()` 等待本次任务图结束。计划拥有任务对象，借用的输入和输出须保持有效直到会话结束。可通过 `session.StopSource().request_stop()` 请求取消。直接销毁未完成的会话也会请求取消并等待任务退出。
+
+[任务测试](ProtoLens/tests/TaskTests.cpp)演示了依赖汇合、并发提交、错误传播和取消。工作线程不应等待同一线程池内的其他任务。
 
 ### CLion
 
@@ -87,7 +101,9 @@ Windows 上使用 Visual Studio 默认工具链和随 CLion 提供的 LLDB。mcp
 
 ## 管理依赖
 
-在 [ProtoLens/mcpp.toml](ProtoLens/mcpp.toml) 的 `[dependencies]` 中声明应用依赖。Taskflow 4.1.0 可通过 `import tf;` 导入。进程测试通过 `[dev-dependencies]` 引用本地包 [tests/process](ProtoLens/tests/process/mcpp.toml)，将 reproc 限定在测试中。随清单提交 [ProtoLens/mcpp.lock](ProtoLens/mcpp.lock)，它只记录应用依赖。Git 会忽略 `ProtoLens/target/` 和 `ProtoLens/.mcpp/`。
+在 [ProtoLens/mcpp.toml](ProtoLens/mcpp.toml) 的 `[dependencies]` 中声明应用依赖。进程测试通过 `[dev-dependencies]` 引用本地包 [tests/process](ProtoLens/tests/process/mcpp.toml)，将 reproc 限定在测试中。随清单提交 [ProtoLens/mcpp.lock](ProtoLens/mcpp.lock)，它只记录应用依赖。Git 会忽略 `ProtoLens/target/` 和 `ProtoLens/.mcpp/`。
+
+应用代码通过 `import protolens.third_party;` 导入[第三方库模块](ProtoLens/src/third_party/ThirdParty.cppm)，也可以单独导入 `protolens.third_party.taskflow`。[Taskflow 4.1.0 封装](ProtoLens/src/third_party/taskflow/Taskflow.cppm)提供 `protolens::third_party::taskflow` 命名空间。用 `TaskGraph::AddTask` 添加任务，可将同一张图中已有的任务指定为前置依赖。`Executor::Run` 等待任务图执行结束，并将任务异常传回调用线程。`Executor::Submit` 返回 `std::future<void>`，调用方须保持任务图及其引用的数据有效直到执行结束。多个任务汇合和重复执行的示例见 [TaskflowTests.cpp](ProtoLens/tests/TaskflowTests.cpp)。
 
 ## 代码质量检查
 

@@ -26,36 +26,49 @@ const Token& ArgumentBinder::Consume()
 
 std::optional<std::span<const Token>> ArgumentBinder::ReadGlobals(GlobalOptions& globals) &&
 {
-    while (!remaining_.empty())
+    while (!remaining_.empty() &&
+           (remaining_.front().kind == TokenKind::ShortOptions || remaining_.front().kind == TokenKind::LongOption))
     {
-        const Token& token = remaining_.front();
+        const Token& token = Consume();
+        std::string_view letters;
         if (token.kind == TokenKind::ShortOptions)
         {
-            // All global spellings are switches, so no letter can consume the tail.
-            for (const char alias : token.name)
+            letters = token.name;
+            while (!letters.empty())
             {
-                if (!globals.Apply(alias, true))
+                const char alias = letters.front();
+                letters.remove_prefix(1);
+                if (!BindGlobal(alias, token, letters, true, globals))
                 {
                     return std::nullopt;
                 }
             }
         }
-        else if (token.kind == TokenKind::LongOption)
+        else
         {
             const std::span<const Option> flags = GlobalOptions::Definitions();
             const std::span<const Option>::iterator flag = std::ranges::find(flags, token.name, &Option::Name);
-            if (token.inlineValue || flag == flags.end() || !globals.Apply(flag->Alias(), true))
+            if (flag == flags.end() || !BindGlobal(flag->Alias(), token, letters, true, globals))
             {
                 return std::nullopt;
             }
         }
-        else
-        {
-            break;
-        }
-        remaining_ = remaining_.subspan(1);
     }
     return remaining_;
+}
+
+bool ArgumentBinder::BindGlobal(char alias, const Token& token, std::string_view& letters, bool root,
+                                GlobalOptions& globals)
+{
+    if (alias != 'j')
+    {
+        return !token.inlineValue && globals.Apply(alias, root);
+    }
+    // The rest of a short group belongs to -j, even if it resembles flags.
+    const std::optional<std::string_view> attached = letters.empty() ? token.inlineValue : std::optional{letters};
+    letters = {};
+    const std::optional<std::string_view> value = TakeValue(attached, true);
+    return value && globals.SetThreadCount(*value);
 }
 
 std::optional<std::string_view> ArgumentBinder::TakeValue(std::optional<std::string_view> attached, bool numeric)

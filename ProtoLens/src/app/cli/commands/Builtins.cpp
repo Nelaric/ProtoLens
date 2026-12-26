@@ -8,12 +8,27 @@
 module protolens.cli.commands.builtins;
 
 import std;
+import protolens.core.result;
 import protolens.cli.command;
 import protolens.cli.argument_parser;
+import protolens.cli.binding;
 import protolens.cli.parameters;
 
 namespace protolens::cli
 {
+namespace
+{
+/// Check the result stream immediately after each built-in page write.
+Handled WritePage(const CommandContext& context, std::string_view page)
+{
+    if (!(context.Output() << page))
+    {
+        return Handled{std::unexpected(Error::From(OutputFailed{}))};
+    }
+    return {};
+}
+} // namespace
+
 HelpCommand::HelpCommand(std::string_view text) : text_(text)
 {
     if (text.empty())
@@ -24,8 +39,7 @@ HelpCommand::HelpCommand(std::string_view text) : text_(text)
 
 Handled HelpCommand::Show(const CommandContext& context) const
 {
-    context.Output() << text_;
-    return {};
+    return WritePage(context, text_);
 }
 
 std::optional<Tokens> HelpCommand::Match(Tokens request, const CommandContext&) const
@@ -38,9 +52,9 @@ std::optional<Tokens> HelpCommand::Match(Tokens request, const CommandContext&) 
     {
         return std::nullopt;
     }
-    // Leave named paths to the registered nodes. Only these exact aliases select root help.
-    if (request.size() == 1 ||
-        (request.size() == 2 && (request[1].raw == "-h" || request[1].raw == "--help" || request[1].raw == "help")))
+    // Leave named paths to registered nodes. Root help binds its own suffix.
+    if (request.size() == 1 || request[1].kind == TokenKind::LongOption || request[1].kind == TokenKind::ShortOptions ||
+        (request.size() == 2 && request[1].raw == "help"))
     {
         return request;
     }
@@ -49,10 +63,23 @@ std::optional<Tokens> HelpCommand::Match(Tokens request, const CommandContext&) 
 
 TerminalResult HelpCommand::HandleMatched(Tokens suffix, const CommandContext& context) const
 {
-    const GlobalOptions& options = context.Options();
-    if (suffix.empty() && !options.Help() && (options.Verbosity() || options.Quiet()))
+    GlobalOptions options = context.Options();
+    if (suffix.empty() && !options.Help() && (options.Verbosity() || options.Quiet() || options.ThreadCount()))
     {
         return Discarded{};
+    }
+    if (suffix.size() > 1 && suffix[1].raw != "help")
+    {
+        // Include the prefix in duplicate checks for "help --threads N".
+        if (!options.Apply('h', false))
+        {
+            return Discarded{};
+        }
+        const std::optional<Tokens> remaining = ArgumentBinder(suffix.subspan(1)).ReadGlobals(options);
+        if (!remaining || !remaining->empty())
+        {
+            return Discarded{};
+        }
     }
     return Show(context);
 }
@@ -72,7 +99,6 @@ TerminalResult VersionCommand::HandleMatched(Tokens suffix, const CommandContext
     {
         return Discarded{};
     }
-    context.Output() << "ProtoLens (unreleased)\n";
-    return Handled{};
+    return WritePage(context, "ProtoLens (unreleased)\n");
 }
 } // namespace protolens::cli

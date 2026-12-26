@@ -8,12 +8,14 @@
 module protolens.cli.command;
 
 import std;
+import protolens.analysis.engine;
 import protolens.cli.argument_parser;
 import protolens.cli.parameters;
 
 namespace protolens::cli
 {
-CommandContext::CommandContext(std::ostream& out, std::ostream& err) : out_(out), err_(err)
+CommandContext::CommandContext(std::ostream& out, std::ostream& err, std::optional<analysis::AnalysisEngine>& engine)
+    : out_(out), err_(err), engine_(engine)
 {
 }
 
@@ -27,6 +29,20 @@ CommandContext CommandContext::WithOptions(GlobalOptions options) const
 const GlobalOptions& CommandContext::Options() const
 {
     return options_;
+}
+
+const analysis::AnalysisEngine& CommandContext::Engine() const
+{
+    const std::optional<int> requested = options_.ThreadCount();
+    const std::size_t count =
+        static_cast<std::size_t>(requested ? *requested : analysis::AnalysisEngine::DefaultThreadCount());
+    if (!engine_ || engine_->ThreadCount() != count)
+    {
+        // Dispatch is serial. Emplace joins the prior pool before acquiring
+        // new threads, so the two pools never overlap.
+        engine_.emplace(count);
+    }
+    return *engine_;
 }
 
 std::ostream& CommandContext::Output() const

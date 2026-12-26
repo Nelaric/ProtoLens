@@ -32,7 +32,8 @@ public:
         const protolens::tests::ProcessRunner runner(executable);
         // Compare aliases byte for byte, including the platform's line endings.
         const protolens::tests::ProcessResult root = runner.Run({});
-        if (root.code != 0 || !root.err.empty() || !root.out.contains("Usage") || !root.out.contains("Global options"))
+        if (root.code != 0 || !root.err.empty() || !root.out.contains("Usage") ||
+            !root.out.contains("Global options") || !root.out.contains("-j, --threads"))
         {
             std::print(std::cerr, "Invalid root help, exit {}\nstdout=[{}]\nstderr=[{}]\n", root.code, root.out,
                        root.err);
@@ -48,11 +49,35 @@ public:
         }
 
         const Invocation cases[] = {
-            {{"--help"}, 0, root.out},         {{"-h"}, 0, root.out},           {{"help"}, 0, root.out},
-            {{"help", "--help"}, 0, root.out}, {{"-V"}, 0, version.out},        {{"unknown", "--help"}, 2, ""},
-            {{"help", "unknown"}, 2, ""},      {{"--version", "extra"}, 2, ""}, {{"--help", "--version"}, 2, ""},
-            {{"--verbose", "unknown"}, 2, ""}, {{"--=invalid"}, 2, ""},         {{"-qv"}, 2, ""},
+            {{"--help"}, 0, root.out},
+            {{"-h"}, 0, root.out},
+            {{"help"}, 0, root.out},
+            {{"help", "--help"}, 0, root.out},
+            {{"-V"}, 0, version.out},
+            {{"unknown", "--help"}, 2, ""},
+            {{"help", "unknown"}, 2, ""},
+            {{"--version", "extra"}, 2, ""},
+            {{"--help", "--version"}, 2, ""},
+            {{"--verbose", "unknown"}, 2, ""},
+            {{"--=invalid"}, 2, ""},
+            {{"-qv"}, 2, ""},
             {{"--", "--help"}, 2, ""},
+            {{"--threads", "2", "help"}, 0, root.out},
+            {{"help", "--threads", "2"}, 0, root.out},
+            {{"help", "-j2"}, 0, root.out},
+            {{"-j2", "help", "--threads", "3"}, 2, ""},
+            {{"help", "--version"}, 2, ""},
+            {{"--help", "--threads=3"}, 0, root.out},
+            {{"-vj2", "-h"}, 0, root.out},
+            {{"--version", "-j1"}, 0, version.out},
+            {{"-j", "1", "--version"}, 0, version.out},
+            {{"--threads", "0", "--help"}, 2, ""},
+            {{"--threads=-1", "--help"}, 2, ""},
+            {{"--threads=2147483648", "--version"}, 2, ""},
+            {{"--threads=2.5", "--help"}, 2, ""},
+            {{"--threads", "--help"}, 2, ""},
+            {{"--threads=1", "-j2", "-h"}, 2, ""},
+            {{"-j2"}, 2, ""},
         };
 
         for (const Invocation& request : cases)

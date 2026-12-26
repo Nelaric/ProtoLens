@@ -2,7 +2,7 @@
 
 /**
  * @file
- * @brief Value types for validated command spellings and global flags.
+ * @brief Value types for validated command spellings and global options.
  * @details Declaration errors abort registration. Input conflicts reject
  * only the current invocation.
  */
@@ -97,11 +97,18 @@ struct IntegerRange
      * @return True for values in the closed interval.
      */
     [[nodiscard]] bool Contains(int value) const;
+
+    /**
+     * @brief Convert an entire decimal token within these bounds.
+     * @param text Token spelling without its option prefix.
+     * @validation Require a nonempty, complete int accepted by Contains.
+     * @return Parsed value or no value on syntax, overflow or range errors.
+     */
+    [[nodiscard]] std::optional<int> Parse(std::string_view text) const;
 };
 
 /**
- * @brief Accumulated flags for one instruction, including its global
- * prefix.
+ * @brief Accumulated options across both sides of the command path.
  * @invariant Accepted requests never combine quiet with verbosity or help
  * with version. Discard the working copy after a rejected flag.
  */
@@ -115,7 +122,7 @@ public:
     [[nodiscard]] static std::span<const Option> Definitions();
 
     /**
-     * @brief Apply a recognized global option to the current invocation.
+     * @brief Apply a global switch to the current invocation.
      * @param alias Canonical short spelling from Definitions.
      * @param root Whether this option precedes the command path.
      * @validation Checks scope, recognized spelling and flag conflicts.
@@ -123,6 +130,21 @@ public:
      * @failure Conflicting flags may have been set. Discard this copy.
      */
     [[nodiscard]] bool Apply(char alias, bool root);
+
+    /**
+     * @brief Bind the process-wide worker count for this invocation.
+     * @param text Decimal value of either spelling of the threads option.
+     * @validation Reject duplicates and delegate positive int conversion
+     * to IntegerRange.
+     * @return False on invalid input, leaving the previous value intact.
+     */
+    [[nodiscard]] bool SetThreadCount(std::string_view text);
+
+    /**
+     * @brief Read the selected worker count without creating a pool.
+     * @return The explicit count or no value for the engine default.
+     */
+    [[nodiscard]] std::optional<int> ThreadCount() const noexcept;
 
     /**
      * @brief Read the accumulated diagnostic level.
@@ -149,6 +171,8 @@ public:
     [[nodiscard]] bool Version() const;
 
 private:
+    /// One occurrence shared by both spellings and binding phases.
+    std::optional<int> threadCount_;
     /// Verbosity count for this request only.
     unsigned verbosity_ = 0;
     /// Suppresses optional diagnostics, including level zero.
