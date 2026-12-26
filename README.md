@@ -125,4 +125,4 @@ API 文档生成在 `.tools/api-docs/html/`。质量检查移植自 [UnrealModFr
 
 ## 许可证
 
-ProtoLens 采用 [MIT 许可证](LICENSE)。
+ProtoLens 采用 [Apache 许可证 2.0](LICENSE)。
