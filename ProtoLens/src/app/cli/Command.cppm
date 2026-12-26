@@ -9,8 +9,53 @@
 export module protolens.cli.command;
 
 import std;
+import protolens.analysis.engine;
+export import protolens.core.result;
 import protolens.cli.argument_parser;
 import protolens.cli.parameters;
+
+namespace protolens::cli
+{
+/// Stable numbers for failures after a command has accepted its input.
+export enum class ErrorCode : std::uint16_t {
+    /// Result stream failed.
+    OutputFailed = 1
+};
+
+/// A failed result write. The application owns the destination stream.
+export struct OutputFailed
+{
+};
+} // namespace protolens::cli
+
+/// Encode the CLI failure without retaining stream state or references.
+export namespace protolens
+{
+/// Codec for a write failure with no additional fields.
+template <> struct ErrorTraits<cli::OutputFailed>
+{
+    /// Identity shared by result writers and the application reporter.
+    static constexpr ErrorId Id{ErrorDomain::Cli, std::to_underlying(cli::ErrorCode::OutputFailed)};
+
+    /**
+     * @brief Represent a write failure with no payload.
+     * @return Zero in every unused word.
+     */
+    static constexpr Error::Context Encode(cli::OutputFailed) noexcept
+    {
+        return {};
+    }
+
+    /**
+     * @brief Recover the marker after the identity check.
+     * @return A write failure independent of the original stream.
+     */
+    static constexpr cli::OutputFailed Decode(const Error::Context&) noexcept
+    {
+        return {};
+    }
+};
+} // namespace protolens
 
 namespace protolens::cli
 {
@@ -35,14 +80,13 @@ export struct Discarded
 
 /**
  * @brief Terminal result of help, version display or an action that has
- * taken responsibility. The result owns its error text so reporting
- * remains safe after command-local fields expire. An execution error never
- * permits another handler to retry the same instruction.
+ * taken responsibility. The application can report the owned failure
+ * after command-local fields expire. Both outcomes stop dispatch.
  */
 export struct Handled
 {
-    /// Empty on success. The application reports nonempty messages once.
-    std::string error{};
+    /// Successful by default. The application reports a failure once.
+    Result<void> result{};
 };
 
 /**
@@ -59,10 +103,9 @@ export using TerminalResult = std::variant<Discarded, Handled>;
 export using Tokens = std::span<const Token>;
 
 /**
- * @brief Invocation-local flags and borrowed output channels.
- * @invariant A derived context copies the flags and shares stream
- * identity. The caller synchronizes access to streams across simultaneous
- * calls.
+ * @brief Invocation-local options and borrowed application resources.
+ * @invariant Dispatch one command at a time per engine slot. A derived
+ * context copies the options and shares the streams and worker pool.
  */
 export class CommandContext final
 {
@@ -71,15 +114,16 @@ public:
      * @brief Start an invocation with default flags.
      * @param[out] out Destination for results and help.
      * @param[out] err Destination for optional diagnostics.
-     * @pre Both streams outlive this context and its copies.
+     * @param[in,out] engine Application-owned lazy worker pool.
+     * @pre The streams and engine slot outlive this context and its copies.
      */
-    CommandContext(std::ostream& out, std::ostream& err);
+    CommandContext(std::ostream& out, std::ostream& err, std::optional<analysis::AnalysisEngine>& engine);
 
     /**
      * @brief Publish flags to a child scope without mutating this context.
      * @param options Accepted prefix or suffix settings.
      * @assumes The binder has checked flag combinations.
-     * @return A context sharing only the streams with this one.
+     * @return A context borrowing the same application resources.
      */
     [[nodiscard]] CommandContext WithOptions(GlobalOptions options) const;
 
@@ -88,6 +132,17 @@ public:
      * @return A read-only reference valid for this context's lifetime.
      */
     [[nodiscard]] const GlobalOptions& Options() const;
+
+    /**
+     * @brief Acquire the shared workers for a validated command.
+     * @pre Call from the command's execution thread after binding. Join
+     * all sessions before the command returns.
+     * @assumes GlobalOptions validated any explicit worker count.
+     * @return Borrowed engine valid until the end of this invocation.
+     * @sideeffects Lazily start workers or replace a differently sized
+     * idle pool. Propagate worker creation errors to the application.
+     */
+    [[nodiscard]] const analysis::AnalysisEngine& Engine() const;
 
     /**
      * @brief Access the result channel for the current invocation.
@@ -111,6 +166,8 @@ private:
     std::ostream& out_;
     /// Borrowed diagnostic channel. Terminal errors belong to the application.
     std::ostream& err_;
+    /// The slot survives dispatch, even when options change between calls.
+    std::optional<analysis::AnalysisEngine>& engine_;
 };
 
 /// Base handler that can construct a root command specification.

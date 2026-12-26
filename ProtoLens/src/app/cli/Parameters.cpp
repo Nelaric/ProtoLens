@@ -52,11 +52,27 @@ bool IntegerRange::Contains(int value) const
     return minimum <= value && value <= maximum;
 }
 
+std::optional<int> IntegerRange::Parse(std::string_view text) const
+{
+    if (text.empty())
+    {
+        return std::nullopt;
+    }
+    int parsed{};
+    const char* const end = text.data() + text.size();
+    const auto [next, error] = std::from_chars(text.data(), end, parsed);
+    if (error != std::errc{} || next != end || !Contains(parsed))
+    {
+        return std::nullopt;
+    }
+    return parsed;
+}
+
 std::span<const Option> GlobalOptions::Definitions()
 {
     // Only immutable names are shared. Each invocation starts with fresh flags.
     static const std::array definitions{Option("help", 'h'), Option("version", 'V'), Option("verbose", 'v'),
-                                        Option("quiet", 'q')};
+                                        Option("quiet", 'q'), Option("threads", 'j')};
     return definitions;
 }
 
@@ -85,6 +101,21 @@ bool GlobalOptions::Apply(char alias, bool root)
     }
     // Conflicting flags may occur on opposite sides of the command path.
     return !(quiet_ && verbosity_) && !(help_ && version_);
+}
+
+bool GlobalOptions::SetThreadCount(std::string_view text)
+{
+    if (threadCount_)
+    {
+        return false;
+    }
+    threadCount_ = IntegerRange{.minimum = 1}.Parse(text);
+    return threadCount_.has_value();
+}
+
+std::optional<int> GlobalOptions::ThreadCount() const noexcept
+{
+    return threadCount_;
 }
 
 unsigned GlobalOptions::Verbosity() const

@@ -16,7 +16,7 @@ NON_CODE = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\
 CLASS_BODY = re.compile(r"\b(class|struct)\b[^;{}]*\{", re.DOTALL)
 ACCESS = re.compile(r"(?m)^[ \t]*(?:public|protected|private):[ \t]*$")
 CALL = re.compile(r"\b([A-Za-z_~]\w*)\s*\(")
-DECLARATION_PREFIX = re.compile(r"[\w:\s<>,*&\[\]]+")
+DECLARATION_PREFIX = re.compile(r"(?:[\w:\s<>,*&\[\]]|\.\.\.)+")
 
 
 def code_only(source: str) -> str:

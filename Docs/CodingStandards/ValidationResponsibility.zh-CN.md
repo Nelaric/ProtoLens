@@ -25,6 +25,6 @@
 
 ## 失败与测试
 
-[CommandChain](../../ProtoLens/src/app/cli/CommandChain.cpp) 仅在 `Pass` 时把原请求交给下一个处理器。匹配后绑定失败以 `Discarded` 结束。`Handled` 自己持有错误文本，即使已经输出部分结果也终止分派。[Application::Run](../../ProtoLens/src/app/Application.cpp) 将成功映射为 0、执行或流错误映射为 1、无效指令映射为 2。测试时分别核对退出码、两个输出流和其他操作是否执行。再调用一次，验证上次的状态没有泄漏。
+[CommandChain](../../ProtoLens/src/app/cli/CommandChain.cpp) 仅在 `Pass` 时把原请求交给下一个处理器。匹配后绑定失败以 `Discarded` 结束。`Handled` 持有 `Result<void>`，即使已经输出部分结果也终止分派。应用统一报告一次执行错误。[Application::Run](../../ProtoLens/src/app/Application.cpp) 将成功映射为 0、执行或流错误映射为 1、无效指令映射为 2。测试时分别核对退出码、两个输出流和其他操作是否执行。再调用一次，验证上次的状态没有泄漏。
 
 [接口文档](HeaderDocumentation.zh-CN.md) · [编码规范](README.zh-CN.md)
