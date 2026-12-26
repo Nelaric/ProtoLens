@@ -1,7 +1,7 @@
 ﻿<!-- Copyright (c) 2026 Nelaric Contributors -->
 
 <p align="center">
-  <img src="Docs/Asset/logo.png" width="160" alt="ProtoLens Logo">
+  <img src="Docs/Asset/logo.png?v=5a63d27d" width="160" alt="ProtoLens Logo">
 </p>
 
 <h1 align="center">ProtoLens</h1>
