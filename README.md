@@ -1,12 +1,18 @@
 ﻿<!-- Copyright (c) 2026 Nelaric Contributors -->
 
-# ProtoLens
+<p align="center">
+  <img src="Docs/Asset/logo.png" width="160" alt="ProtoLens Logo">
+</p>
 
-ProtoLens 是一款面向未知二进制网络协议的 AI 辅助逆向分析工具。
+<h1 align="center">ProtoLens</h1>
 
-拿到一组没有格式说明的二进制报文时，怎样判断一条消息从哪里开始、在哪里结束？哪些字节表示长度，哪些可能是消息类型？ProtoLens 的目标是让 AI 从多条报文中提出候选解释，列出支持和反驳每种解释的样本，帮助分析者决定下一步该验证什么。
+<p align="center">面向未知二进制网络协议的 AI 辅助逆向分析工具</p>
 
-## 一个长度字段的例子
+拿到一组没有格式说明的二进制报文，怎样判断消息从哪里开始、在哪里结束？哪些字节记录了长度，哪些可能表示消息类型？ProtoLens 的目标是让 AI 对照多条报文提出假设，标出支持或反驳每种假设的字节，帮助分析者选择下一条值得采集的样本。
+
+**项目状态**　ProtoLens 尚未发布。当前命令行支持查看帮助和版本，协议推断功能仍在开发中。
+
+## 如何判断长度字段占几个字节？
 
 下面是三条虚构的消息，每行一条，字节以十六进制表示。
 
@@ -23,11 +29,93 @@ ProtoLens 是一款面向未知二进制网络协议的 AI 辅助逆向分析工
 | 长度占 1 个字节 | 第 2 个字节表示长度，第 3 个字节是独立字段 | 单字节最多表示 255，检查更长的消息是否采用不同格式 |
 | 长度占 2 个字节 | 第 2、3 个字节按小端序组成长度 | 载荷长度为 256 时，这两个字节应为 `00 01` |
 
-再找一条相同格式、载荷长度已知为 256 字节的消息，就能区分这两种解释。让每个推断都能回到具体字节，并能用新样本检验，是 ProtoLens 的设计目标。
+最值得找的是一条载荷恰好为 256 字节、消息头格式相同的报文。如果第 2、3 个字节是 `00 01`，按小端序读取就得到 256。这个样本支持双字节长度的假设，也排除了单靠第 2 个字节直接记录载荷字节数的解释。
 
-## 项目状态
+## 快速开始
 
-ProtoLens 处于早期开发阶段，尚未发布。上面的例子用于说明分析思路，协议推断功能仍在开发中。
+Windows 上使用 [mcpp 2026.12.18.1](https://github.com/mcpp-community/mcpp/releases/tag/v2026.12.18.1) 和 Visual Studio 的“使用 C++ 的桌面开发”工作负载，包含 MSVC、标准库模块及 Windows SDK。解压 Windows x64 发行包，保留其中的 `registry/`，将 `bin/` 加入用户 `PATH`。首次构建需要联网下载工具和依赖。
+
+```sh
+cd ProtoLens
+mcpp --version
+mcpp build
+mcpp test
+```
+
+`mcpp test` 先构建程序，再运行内存测试和真实进程测试。CI 使用 `mcpp test --locked` 检查应用依赖的解析结果。发布构建使用 `mcpp build --release`。
+
+### 命令行
+
+在 `ProtoLens/` 工程目录运行以下命令。
+
+```sh
+mcpp run -q -- --help
+mcpp run -q -- --version
+```
+
+无参数、`help`、`-h` 和 `--help` 均显示帮助。`-V` 和 `--version` 显示版本，当前为 `ProtoLens (unreleased)`。
+
+成功时退出码为 `0`，命令执行失败时为 `1`。无效指令静默返回 `2`，不写入标准输出或标准错误。
+
+`inspect`、`inspect schema`、`export` 和 `show` 只在测试中登记。新增命令时可参阅[命令注册测试](ProtoLens/tests/CliTests.cpp)。
+
+## 开发环境
+
+用 CLion 打开包含 [mcpp.toml](ProtoLens/mcpp.toml) 的 [ProtoLens/](ProtoLens/) 子目录。源码、测试、依赖清单和构建产物都在这个工程目录内。
+
+命名模块使用 `.cppm` 声明接口，模板和内联函数的定义保留在接口中。需要独立实现时使用同名 `.cpp` 文件。
+
+[main.cpp](ProtoLens/src/main.cpp) 用 `ProcessArguments` 跳过程序名，构造 `protolens::application::Application` 并调用唯一的 `Run(args)`。[Application.cpp](ProtoLens/src/app/Application.cpp) 解析参数，调用 [CommandChain](ProtoLens/src/app/cli/CommandChain.cpp) 分派命令，并返回退出码。[Cli.cppm](ProtoLens/src/app/cli/Cli.cppm) 汇总 CLI 模块的公开接口。
+
+### CLion
+
+安装 [mcpp](https://plugins.jetbrains.com/plugin/35632-mcpp) 和 [C++ Modules Language Server](https://plugins.jetbrains.com/plugin/35609) 插件。在 `ProtoLens/` 子目录执行以下命令，让 CLion 的代码分析使用 mcpp 解析出的编译参数。
+
+```sh
+mcpp emit build-database --spec compile-commands -o compile_commands.json
+```
+
+用 CLion 打开 `ProtoLens/compile_commands.json`，选择作为项目打开。新增或移除源文件、调整依赖或更换工具链后，重新执行上面的命令并重载编译数据库。生成的文件包含本机绝对路径，Git 已忽略它。
+
+保留 CLion 的代码检查。如果之前选过仅使用 mcppls，可在 **Tools → mcppls** 中恢复当前项目的 CLion 引擎。若个别文件仍缺少检查，请在编辑器右上角的检查控件中确认文件没有被排除，且高亮级别为全部问题。
+
+[ProtoLens](ProtoLens/.run/ProtoLens.run.xml) 配置会先编译，再运行或调试程序。只编译时，选择 [ProtoLens Build](ProtoLens/.run/ProtoLens%20Build.run.xml) 并点击运行。两个配置都使用 CLion 当前打开的工程目录。
+
+Windows 上使用 Visual Studio 默认工具链和随 CLion 提供的 LLDB。mcpp 默认使用 `dev` 配置，链接器生成 PDB。可在 [main.cpp](ProtoLens/src/main.cpp) 的 `main` 函数里设置断点验证。
+
+本机验证使用 mcpp 插件 1.6.0 和语言服务插件 0.25.1。mcpp 2026.12.24.1 在编译数据库中用 `-isystem` 表示依赖头文件目录。该语言服务版本处理 MSVC 参数时会漏掉这个目录，导致 [Process.cpp](ProtoLens/tests/process/src/Process.cpp) 中的 `reproc/run.h` 无法解析。项目和 CI 目前使用 2026.12.18.1，相关修复见 [mcppls #111](https://github.com/Sunrisepeak/mcpp-language-server/pull/111)。
+
+## 管理依赖
+
+在 [ProtoLens/mcpp.toml](ProtoLens/mcpp.toml) 的 `[dependencies]` 中声明应用依赖。Taskflow 4.1.0 可通过 `import tf;` 导入。进程测试通过 `[dev-dependencies]` 引用本地包 [tests/process](ProtoLens/tests/process/mcpp.toml)，将 reproc 限定在测试中。随清单提交 [ProtoLens/mcpp.lock](ProtoLens/mcpp.lock)，它只记录应用依赖。Git 会忽略 `ProtoLens/target/` 和 `ProtoLens/.mcpp/`。
+
+## 代码质量检查
+
+默认分支的必需检查为 GitHub Actions 上报的 `CI Result`。Windows 构建和 CLI 测试、`Quality` 工作流都成功时，汇总检查才通过。
+
+[CI](.github/workflows/ci.yml) 在 PR 创建、更新提交、重新打开或编辑时运行 Windows 构建、CLI 测试和 [Quality](.github/workflows/quality.yml)，也可以在 GitHub Actions 中手动运行。PR 会核对合并提交、标题、来源分支和提交标题。例如，分支可命名为 `ci/check-format`，PR 和提交标题可写成 `ci: check source formatting`。完整前缀见 [命名规则](Scripts/check_git_naming.py)。
+
+C++ 使用 4 个空格缩进。仓库文本统一用 LF 换行，C++ 和 Markdown 保存为带 BOM 的 UTF-8，脚本和配置保存为无 BOM 的 UTF-8。PR 对变更文件检查版权头和接口文档增量，覆盖 `.cppm` 模块接口。手动运行和以下本地命令会检查全部项目文件，自动跳过 Git 忽略的构建产物和依赖。
+
+在仓库根目录使用 Python 3.12 运行以下命令。文档生成和工作流检查还需要将 Doxygen 1.18.0 与 actionlint 1.7.12 加入 `PATH`。
+
+```sh
+python -m pip install clang-format==18.1.8 ruff==0.11.13
+python Scripts/check_format.py
+python Scripts/check_text.py
+python Scripts/CI/check_repository.py copyright
+python Scripts/check_public_docs.py
+python Scripts/check_doxygen_style.py
+python Scripts/check_header_docs.py
+python Scripts/run_doxygen.py
+actionlint -shellcheck= -pyflakes=
+python Scripts/CI/check_repository.py configuration
+ruff check --config ruff.toml .
+python Scripts/CI/check_repository.py python
+python -m unittest discover -s Scripts -p 'test_*.py'
+```
+
+API 文档生成在 `.tools/api-docs/html/`。质量检查移植自 [UnrealModFramework](https://github.com/Nelaric/UnrealModFramework/tree/ea5c98f98dc16a47beb1f874a41b61413392bd8b)。
 
 ## 参与贡献
 
