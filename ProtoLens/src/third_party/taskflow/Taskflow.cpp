@@ -3,13 +3,16 @@
 /**
  * @file
  * @brief Translate ProtoLens task dependencies into Taskflow edges.
- * @details Keep Taskflow types here. With Taskflow 4.1.0, MSVC reports
- * an incomplete tf::Graph in importers of classes with Taskflow members.
+ * @details MSVC 19.52 sees an incomplete tf::Graph when instantiating
+ * Taskflow 4.1.0 node variants through the tf module. Compile the full
+ * definitions in the global module fragment of this adapter only.
  */
+module;
+#include <taskflow/taskflow.hpp>
+
 module protolens.third_party.taskflow;
 
 import std;
-import tf;
 
 namespace protolens::third_party::taskflow
 {
