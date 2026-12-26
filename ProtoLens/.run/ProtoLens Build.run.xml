@@ -1,0 +1,6 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration name="ProtoLens Build" type="McppRunConfiguration" factoryName="McppRunConfiguration">
+    <option name="command" value="build" />
+    <method v="2" />
+  </configuration>
+</component>
