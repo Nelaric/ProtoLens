@@ -63,7 +63,7 @@ CommandSpec::CommandSpec(std::initializer_list<std::string_view> path, std::stri
     : description_(std::move(description)), priority_(priority.value_or(static_cast<int>(path.size()))),
       selector_(std::move(selector)), matches_(std::move(matches))
 {
-    if (!path.size() || *path.begin() == "help")
+    if (!path.size() || *path.begin() == "help" || *path.begin() == "version")
     {
         throw std::invalid_argument("Missing or reserved command path");
     }

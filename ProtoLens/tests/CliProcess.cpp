@@ -41,10 +41,17 @@ public:
         }
 
         const protolens::tests::ProcessResult version = runner.Run(std::array{"--version"});
-        if (version.code != 0 || !version.err.empty() || !version.out.contains("ProtoLens (unreleased)"))
+        if (version.code != 0 || !version.err.empty() || !version.out.contains("ProtoLens v0.1.2"))
         {
             std::print(std::cerr, "Invalid version, exit {}\nstdout=[{}]\nstderr=[{}]\n", version.code, version.out,
                        version.err);
+            return 1;
+        }
+
+        const protolens::tests::ProcessResult versionHelp = runner.Run(std::array{"help", "version"});
+        if (versionHelp.code != 0 || !versionHelp.err.empty() || !versionHelp.out.contains("ProtoLens version"))
+        {
+            std::cerr << "Invalid help for the version command.\n";
             return 1;
         }
 
@@ -54,6 +61,14 @@ public:
             {{"help"}, 0, root.out},
             {{"help", "--help"}, 0, root.out},
             {{"-V"}, 0, version.out},
+            {{"version"}, 0, version.out},
+            {{"version", "-j2"}, 0, version.out},
+            {{"version", "-h"}, 0, versionHelp.out},
+            {{"version", "--help"}, 0, versionHelp.out},
+            {{"version", "extra"}, 2, ""},
+            {{"version", "--version"}, 2, ""},
+            {{"version", "help", "version"}, 2, ""},
+            {{"--version", "version"}, 2, ""},
             {{"unknown", "--help"}, 2, ""},
             {{"help", "unknown"}, 2, ""},
             {{"--version", "extra"}, 2, ""},

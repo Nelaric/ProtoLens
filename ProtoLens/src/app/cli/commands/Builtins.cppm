@@ -27,10 +27,11 @@ public:
 Usage
   ProtoLens [options] <command> [arguments]
   ProtoLens help [command ...]
-  ProtoLens --version
+  ProtoLens version
 
 Commands
   help     Show program or command help
+  version  Show the program version
   inspect  Find candidate record lengths and alignments in a binary file
 
 Global options
@@ -88,7 +89,7 @@ class VersionCommand final : public Command
 {
 private:
     /**
-     * @brief Claim every root version request, including malformed ones.
+     * @brief Match the version command, its help target or a version flag.
      * @param request Unconsumed path, possibly empty.
      * @param context Prefix flags checked by ArgumentBinder.
      * @return The path for a version request, otherwise no match.
@@ -96,11 +97,12 @@ private:
     [[nodiscard]] std::optional<Tokens> Match(Tokens request, const CommandContext& context) const override;
 
     /**
-     * @brief Report the development version for an exact request.
-     * @param suffix Remaining arguments after the version flag.
+     * @brief Report the development version or show command help.
+     * @param suffix Matched request following the global prefix.
      * @param context Borrowed output channel.
-     * @validation Rejects any trailing tokens before writing.
-     * @return Discarded on trailing input, otherwise the write outcome.
+     * @validation Bind global options after the command word and reject
+     * extra operands or a second version request.
+     * @return Discarded on invalid input, otherwise the write outcome.
      */
     [[nodiscard]] TerminalResult HandleMatched(Tokens suffix, const CommandContext& context) const override;
 };
