@@ -7,6 +7,8 @@
 export module protolens.analysis.message.boundary.report;
 
 import std;
+import protolens.analysis.message.boundary.rule;
+import protolens.analysis.message.boundary.fixed.period;
 export import protolens.core.result;
 export import protolens.analysis.message.boundary.hypothesis;
 
@@ -15,11 +17,26 @@ export namespace protolens::analysis::message::boundary
 /// Self-contained output with no references into scan buffers.
 struct BoundaryReport
 {
-    std::filesystem::path name; ///< Input basename.
-    std::uint64_t sizeBytes;    ///< File size.
-    BoundaryStatus status;      ///< Combined search result.
-    FixedDiscovery fixed;       ///< Period observations.
-    LengthDiscovery length;     ///< Field search summary.
+    std::filesystem::path name;     ///< Input basename.
+    std::uint64_t sizeBytes;        ///< File size.
+    BoundaryStatus status;          ///< Combined search result.
+    FixedDiscovery fixed;           ///< Period observations.
+    SearchSummary length;           ///< Fixed-width fields.
+    SearchSummary delimiter;        ///< Terminators.
+    SearchSummary marker;           ///< Heads and tails.
+    SearchSummary varint;           ///< Variable fields.
+    SearchSummary escaped;          ///< Stuffed lengths.
+    SearchSummary nested;           ///< Child searches.
+    std::uint64_t nestedBytes = 0;  ///< Payload bytes sampled.
+    std::uint64_t sampleBytes = 0;  ///< Discovery prefix.
+    std::uint64_t patternCount = 0; ///< Repeated keys observed.
+    /// Exact short cycle that makes shifted controls non-independent.
+    std::optional<std::uint32_t> repeatedUnit;
+    bool patternsLimited = false;                ///< Pattern caps reached.
+    std::vector<PatternObservation> patterns;    ///< Bounded examples.
+    std::vector<Counterexample> counterexamples; ///< Failed predictions.
+    bool divergencesLimited = false;             ///< Pair output capped.
+    std::vector<Divergence> divergences;         ///< First disagreements.
     /// Ranked groups, each with at least one proposed rule.
     std::vector<FramingHypothesis> hypotheses;
 };

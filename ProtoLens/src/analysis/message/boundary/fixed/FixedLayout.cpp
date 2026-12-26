@@ -11,15 +11,13 @@ import protolens.analysis.message.boundary.rule;
 
 namespace protolens::analysis::message::boundary
 {
-namespace
-{
 // Divide before multiplying to support files near the offset limit.
-std::uint64_t Boundary(std::uint64_t size, std::uint64_t index, std::uint64_t count)
+std::uint64_t FixedLayout::Boundary(std::uint64_t size, std::uint64_t index, std::uint64_t count)
 {
     return size / count * index + size % count * index / count;
 }
 
-std::vector<ByteRange> Subdivide(std::uint64_t size)
+std::vector<ByteRange> FixedLayout::Subdivide(std::uint64_t size)
 {
     std::set<std::uint64_t> cuts{0, size};
     for (std::uint32_t count = 2; count <= 8; ++count)
@@ -41,7 +39,6 @@ std::vector<ByteRange> Subdivide(std::uint64_t size)
     }
     return intervals;
 }
-} // namespace
 
 FixedLayout::FixedLayout(std::uint64_t size, std::uint32_t limit, std::uint32_t blockSize)
     : ScanLayout(size, blockSize, limit, 3), maxPeriod(limit), intervals(Subdivide(size))

@@ -7,6 +7,7 @@
 export module protolens.analysis.message.boundary.fixed.compare;
 
 import std;
+import protolens.analysis.message.boundary.rule;
 import protolens.core.task;
 import protolens.analysis.message.boundary.fixed.period;
 import protolens.analysis.message.boundary.read_block;
@@ -38,6 +39,27 @@ public:
     CompareBatchTask(const BlockBuffer& input, const DistanceBatch& batch, BatchStats& output);
 
 private:
+    /**
+     * @brief Compare the pairs owned by one stripe.
+     * @param input Source block with left context.
+     * @param stripe Right-hand positions to visit.
+     * @param spec Distance and segment geometry.
+     * @param[in,out] stats Exclusive batch counters.
+     */
+    static void CompareStripe(const BlockBuffer& input, ByteRange stripe, const DistanceSpec& spec,
+                              DistanceStats& stats);
+
+    /**
+     * @brief Accumulate equal pairs and phase mismatches.
+     * @param input Buffered input with preceding bytes.
+     * @param range Right-hand positions inside the core.
+     * @param distance Lag in bytes.
+     * @param[in,out] global All-pairs counts.
+     * @param[in,out] local Optional within-segment counts.
+     */
+    static void CompareRange(const BlockBuffer& input, ByteRange range, std::uint32_t distance, RegionStats& global,
+                             RegionStats* local);
+
     /**
      * @brief Record global pairs and those within the same segment.
      * @param stop Cancellation checked between cache-sized stripes.

@@ -39,5 +39,13 @@ struct FrequencyStats
      * @return Sum of squared frequencies of individual byte values.
      */
     [[nodiscard]] double Background(std::span<const ByteRange> bins, ByteRange region) const;
+
+private:
+    /**
+     * @brief Combine frequency bins of equal size.
+     * @param[in,out] into Exclusive destination.
+     * @param from Read-only contribution.
+     */
+    static void Add(std::span<std::uint64_t> into, std::span<const std::uint64_t> from);
 };
 } // namespace protolens::analysis::message::boundary

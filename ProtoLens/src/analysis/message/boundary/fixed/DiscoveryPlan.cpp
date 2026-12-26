@@ -7,6 +7,7 @@
 module protolens.analysis.message.boundary.fixed.discovery;
 
 import std;
+import protolens.analysis.message.boundary.rule;
 import protolens.core.task;
 import protolens.analysis.engine;
 import protolens.analysis.message.boundary.fixed.period;
@@ -125,7 +126,9 @@ private:
     GapHistogram& output_;
 };
 
-std::vector<std::uint32_t> TopSpacings(const GapHistogram& gaps, bool& truncated)
+} // namespace
+
+std::vector<std::uint32_t> FixedDiscoveryPlan::TopSpacings(const GapHistogram& gaps, bool& truncated)
 {
     std::vector<std::uint32_t> distances;
     for (std::uint32_t d = 2; d < gaps.votes.size(); ++d)
@@ -151,10 +154,9 @@ std::vector<std::uint32_t> TopSpacings(const GapHistogram& gaps, bool& truncated
     }
     return distances;
 }
-} // namespace
 
-TaskPlan BuildDiscoveryPlan(const InputFile& input, const FixedLayout& layout, ByteRange blocks,
-                            DiscoveryWorkspace& slots)
+TaskPlan FixedDiscoveryPlan::Build(const InputFile& input, const FixedLayout& layout, ByteRange blocks,
+                                   DiscoveryWorkspace& slots)
 {
     TaskPlan plan;
     SlotTails tails(slots.size());
@@ -185,16 +187,16 @@ TaskPlan BuildDiscoveryPlan(const InputFile& input, const FixedLayout& layout, B
     }
     if (blocks.end == layout.BlockCount())
     {
-        ReduceSlots(plan, tails, 0, [&](std::size_t i) -> FrequencyStats& { return slots[i].frequencies; });
+        SlotReduction::Reduce(plan, tails, 0, [&](std::size_t i) -> FrequencyStats& { return slots[i].frequencies; });
         for (std::size_t w = 0; w < 3; ++w)
         {
-            ReduceSlots(plan, tails, w + 1, [&](std::size_t i) -> GapHistogram& { return slots[i].gaps[w]; });
+            SlotReduction::Reduce(plan, tails, w + 1, [&](std::size_t i) -> GapHistogram& { return slots[i].gaps[w]; });
         }
     }
     return plan;
 }
 
-Candidates SelectCandidates(const std::array<GapHistogram, 3>& gaps)
+Candidates FixedDiscoveryPlan::Select(const std::array<GapHistogram, 3>& gaps)
 {
     Candidates result;
     const std::uint32_t limit = static_cast<std::uint32_t>(gaps.front().votes.size() - 1);

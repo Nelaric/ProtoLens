@@ -7,6 +7,7 @@
 module protolens.analysis.message.boundary.fixed.verification;
 
 import std;
+import protolens.analysis.message.boundary.rule;
 import protolens.core.task;
 import protolens.analysis.engine;
 import protolens.analysis.message.boundary.input;
@@ -71,11 +72,6 @@ private:
     PeriodResult& output_;
 };
 
-std::uint64_t FirstOffset(ByteRange range, std::uint32_t phase, std::uint32_t period)
-{
-    return range.begin + (phase + period - range.begin % period) % period;
-}
-
 class InferLayoutsTask final : public Task
 {
 public:
@@ -86,6 +82,11 @@ public:
     }
 
 private:
+    static std::uint64_t FirstOffset(ByteRange range, std::uint32_t phase, std::uint32_t period)
+    {
+        return range.begin + (phase + period - range.begin % period) % period;
+    }
+
     RegionLayouts Infer(ByteRange range, const RegionStats& stats) const
     {
         RegionLayouts result{range, {}, {}};
@@ -176,7 +177,9 @@ private:
     std::vector<RegionLayouts>& output_;
 };
 
-BatchStats MakeStats(const DistanceBatch& batch)
+} // namespace
+
+BatchStats FixedVerificationPlan::MakeStats(const DistanceBatch& batch)
 {
     BatchStats stats;
     for (const DistanceSpec& spec : batch)
@@ -190,9 +193,8 @@ BatchStats MakeStats(const DistanceBatch& batch)
     }
     return stats;
 }
-} // namespace
 
-VerificationPlan BuildVerificationBatches(const FixedLayout& layout, std::span<const std::uint32_t> periods)
+VerificationPlan FixedVerificationPlan::Batches(const FixedLayout& layout, std::span<const std::uint32_t> periods)
 {
     std::map<std::uint32_t, std::optional<std::size_t>> distances;
     for (std::size_t i = 0; i < periods.size(); ++i)
@@ -227,9 +229,9 @@ VerificationPlan BuildVerificationBatches(const FixedLayout& layout, std::span<c
     return batches;
 }
 
-TaskPlan BuildVerificationPlan(const InputFile& input, const FixedLayout& layout, ByteRange blocks,
-                               const VerificationPlan& batches, const FrequencyStats& frequencies,
-                               VerificationWorkspace& workspace)
+TaskPlan FixedVerificationPlan::Build(const InputFile& input, const FixedLayout& layout, ByteRange blocks,
+                                      const VerificationPlan& batches, const FrequencyStats& frequencies,
+                                      VerificationWorkspace& workspace)
 {
     TaskPlan plan;
     SlotTails tails(workspace.slots.size());
@@ -263,8 +265,8 @@ TaskPlan BuildVerificationPlan(const InputFile& input, const FixedLayout& layout
 
     for (std::size_t b = 0; b < batches.size(); ++b)
     {
-        const TaskHandle root = ReduceSlots(plan, tails, b, [&](std::size_t slot) -> BatchStats&
-                                            { return workspace.slots[slot].batches[b]; });
+        const TaskHandle root = SlotReduction::Reduce(plan, tails, b, [&](std::size_t slot) -> BatchStats&
+                                                      { return workspace.slots[slot].batches[b]; });
         for (std::size_t i = 0; i < batches[b].size(); ++i)
         {
             const DistanceSpec& spec = batches[b][i];

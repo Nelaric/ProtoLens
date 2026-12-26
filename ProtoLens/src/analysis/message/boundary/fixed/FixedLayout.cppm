@@ -7,6 +7,7 @@
 export module protolens.analysis.message.boundary.fixed.layout;
 
 import std;
+import protolens.analysis.message.boundary.rule;
 export import protolens.analysis.message.boundary.layout;
 
 export namespace protolens::analysis::message::boundary
@@ -36,5 +37,22 @@ public:
     const std::uint32_t maxPeriod;
     /// Disjoint frequency bins for every possible segment count.
     const std::vector<ByteRange> intervals;
+
+private:
+    /**
+     * @brief Compute an interior division without overflow.
+     * @param size Input extent.
+     * @param index Cut number within the subdivision.
+     * @param count Positive number of segments.
+     * @return Absolute byte position.
+     */
+    static std::uint64_t Boundary(std::uint64_t size, std::uint64_t index, std::uint64_t count);
+
+    /**
+     * @brief Partition the input at all possible segment boundaries.
+     * @param size Whole input size.
+     * @return Nonempty elementary ranges in order.
+     */
+    static std::vector<ByteRange> Subdivide(std::uint64_t size);
 };
 } // namespace protolens::analysis::message::boundary
