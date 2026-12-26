@@ -1,0 +1,84 @@
+# Copyright (c) 2026 Nelaric Contributors
+name: CI
+run-name: ${{ github.event.pull_request.title || 'Manual CI' }}
+
+on:
+    pull_request:
+        types: [opened, synchronize, reopened, edited]
+    workflow_dispatch:
+
+concurrency:
+    # Supersede a previous run when GitHub admits its replacement.
+    group: >-
+        ${{ github.event_name == 'pull_request' &&
+                format('ci-{0}-{1}-{2}', github.base_ref, github.event.pull_request.head.repo.id, github.head_ref)
+                || format('ci-manual-{0}', github.ref) }}
+    cancel-in-progress: true
+
+permissions:
+    contents: read
+    pull-requests: read
+
+jobs:
+    build:
+        name: Build and test (MSVC)
+        runs-on: windows-2025
+        timeout-minutes: 20
+        permissions:
+            contents: read
+        steps:
+            - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+              with:
+                  fetch-depth: 2
+                  persist-credentials: false
+            - name: Check for the application project
+              id: project
+              shell: bash
+              run: |
+                  if [[ -f ProtoLens/mcpp.toml ]]; then
+                      echo "present=true" >> "$GITHUB_OUTPUT"
+                  elif [[ -e ProtoLens ]] || git cat-file -e HEAD^1:ProtoLens 2>/dev/null; then
+                      echo "::error::Expected ProtoLens/mcpp.toml for the application build."
+                      exit 1
+                  else
+                      echo "present=false" >> "$GITHUB_OUTPUT"
+                      echo "No application sources yet. MSVC build and CLI tests do not apply." >> "$GITHUB_STEP_SUMMARY"
+                  fi
+            - name: Install mcpp
+              if: steps.project.outputs.present == 'true'
+              shell: pwsh
+              run: |
+                  $version = '2026.12.18.1'
+                  $name = "mcpp-$version-windows-x86_64"
+                  $archive = Join-Path $env:RUNNER_TEMP "$name.zip"
+                  Invoke-WebRequest "https://github.com/mcpp-community/mcpp/releases/download/v$version/$name.zip" -OutFile $archive
+                  if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne 'c57a9299b6be56d07d1d4a871bceb45fa5fd6a178a0d592af8d43fba94d3725d') {
+                      throw 'Unexpected mcpp archive hash'
+                  }
+                  Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+                  Join-Path $env:RUNNER_TEMP "$name/bin" >> $env:GITHUB_PATH
+            - name: Build application and run CLI tests
+              if: steps.project.outputs.present == 'true'
+              working-directory: ProtoLens
+              run: mcpp test --locked
+
+    quality:
+        name: Quality
+        uses: ./.github/workflows/quality.yml
+
+    result:
+        name: CI Result
+        needs: [build, quality]
+        if: always()
+        runs-on: ubuntu-24.04
+        timeout-minutes: 5
+        permissions: {}
+        steps:
+            - name: Require a successful build, tests and quality checks
+              env:
+                  BUILD: ${{ needs.build.result }}
+                  QUALITY: ${{ needs.quality.result }}
+              run: |
+                  echo "Build and test (MSVC) = $BUILD"
+                  echo "Quality = $QUALITY"
+                  [[ "$BUILD" == success && "$QUALITY" == success ]]
