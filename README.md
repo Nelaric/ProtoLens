@@ -16,7 +16,7 @@
 
 拿到一组没有格式说明的二进制报文，怎样判断消息从哪里开始、在哪里结束？哪些字节记录了长度，哪些可能表示消息类型？ProtoLens 的目标是让 AI 对照多条报文提出假设，标出支持或反驳每种假设的字节，帮助分析者选择下一条值得采集的样本。
 
-**项目状态**　ProtoLens 尚未发布。当前命令行支持查看帮助和版本，协议推断功能仍在开发中。
+**项目状态**　ProtoLens 尚未发布。命令行已能从原始二进制流中推断定长消息和带长度字段的消息边界。AI 辅助分析仍在开发中。
 
 ## 如何判断长度字段占几个字节？
 
@@ -57,17 +57,48 @@ mcpp test
 ```sh
 mcpp run -q -- --help
 mcpp run -q -- --version
+mcpp run -q -- help message boundary
 ```
 
 无参数、`help`、`-h` 和 `--help` 均显示帮助。`version`、`-V` 和 `--version` 均输出 `ProtoLens v0.1.2`。
 
 全局选项 `-j N` 或 `--threads N` 设置所有任务共享的工作线程总数。也可写成 `-j8` 或 `--threads=8`。每次调用只能指定一次，取值为正整数。默认将逻辑处理器数乘以 0.9 后向下取整，至少使用 1 个工作线程。例如，32 个逻辑处理器默认使用 28 个工作线程。
 
-可以用 `mcpp run -q -- --threads 8 --help` 检查参数。帮助和版本命令只校验选项，不启动工作线程。目前尚未注册具体分析任务。
+线程选项可以放在完整命令路径之前或之后。例如，`-j8 message boundary stream.bin` 和 `message boundary stream.bin -j8` 等价。帮助和版本命令只校验选项，不启动工作线程。
 
 成功时退出码为 `0`，命令执行失败时为 `1`。无效指令静默返回 `2`，不写入标准输出或标准错误。
 
-`inspect`、`inspect schema`、`export` 和 `show` 只在测试中登记。新增命令时可参阅[命令注册测试](ProtoLens/tests/CliTests.cpp)。
+### 推断消息边界
+
+在 `ProtoLens/` 目录用 PowerShell 把上面的三条消息按顺序写入临时文件，再分析这 19 个字节。
+
+```powershell
+$sample = New-TemporaryFile
+try {
+    $bytes = [byte[]](
+        0x01, 0x03, 0x00, 0x41, 0x42, 0x43,
+        0x01, 0x05, 0x00, 0x48, 0x45, 0x4C, 0x4C, 0x4F,
+        0x02, 0x02, 0x00, 0xFF, 0x00
+    )
+    [System.IO.File]::WriteAllBytes($sample.FullName, $bytes)
+    mcpp run -q -- message boundary $sample.FullName
+} finally {
+    Remove-Item -LiteralPath $sample.FullName
+}
+```
+
+排在首位的假设将输入分成三条消息，字节区间分别为 `[0, 6)`、`[6, 14)` 和 `[14, 19)`。偏移从 0 开始，区间不含右端点。
+
+在每条消息的偏移 1 处，读取单字节整数（`UINT8`）或双字节小端整数（`UINT16_LE`），再加上 3 字节的头部，都会得到相同的消息长度。报告将两条规则归到同一组。仅凭这三条消息，证据仍然较弱（`WEAK`）。报告建议用字段值为 256 的消息区分这两种解释。
+
+分析自己的二进制文件时，将 `stream.bin` 换成文件路径。默认在终端显示文本，用 `--format=json` 可输出结构化报告。`-o` 默认新建 JSON 文件，目标已存在时会报错并保留原文件。
+
+```sh
+mcpp run -q -- message boundary stream.bin --format=json
+mcpp run -q -- message boundary stream.bin -o report.json
+```
+
+`--max-period` 只限制定长搜索的最大周期，单位为字节，默认值为 `4096`，可取 `2` 到 `65536`。报告含有原始字节预览，分享前请检查样本是否已脱敏。
 
 ## 开发环境
 
@@ -76,6 +107,8 @@ mcpp run -q -- --version
 命名模块使用 `.cppm` 声明接口，模板和内联函数的定义保留在接口中。需要独立实现时使用同名 `.cpp` 文件。
 
 [main.cpp](ProtoLens/src/main.cpp) 用 `ProcessArguments` 跳过程序名，构造 `protolens::application::Application` 并调用唯一的 `Run(args)`。[Application.cpp](ProtoLens/src/app/Application.cpp) 解析参数，调用 [CommandChain](ProtoLens/src/app/cli/CommandChain.cpp) 分派命令，并返回退出码。[Cli.cppm](ProtoLens/src/app/cli/Cli.cppm) 汇总 CLI 模块的公开接口。
+
+新增命令时可参阅[命令行模块设计](Docs/Modules/CLI/README.zh-CN.md)和[命令注册测试](ProtoLens/tests/CliTests.cpp)。`inspect`、`inspect schema`、`export` 和 `show` 只在测试中登记。
 
 ### 任务执行
 
