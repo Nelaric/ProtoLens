@@ -39,7 +39,7 @@ int Application::Run(std::span<const std::string_view> args) const
 {
     try
     {
-        const auto instruction = cli::ArgumentParser(args).Parse();
+        const std::optional<cli::ParsedInstruction> instruction = cli::ArgumentParser(args).Parse();
         if (!instruction)
         {
             return 2;
@@ -48,8 +48,8 @@ int Application::Run(std::span<const std::string_view> args) const
         // The chain owns the production nodes. A new context isolates all flag changes.
         const cli::CommandChain chain;
         const cli::CommandContext context(out_, err_);
-        const auto result = chain.Dispatch(*instruction, context);
-        const auto* handled = std::get_if<cli::Handled>(&result);
+        const cli::CommandResult result = chain.Dispatch(*instruction, context);
+        const cli::Handled* handled = std::get_if<cli::Handled>(&result);
         if (!handled)
         {
             return 2;

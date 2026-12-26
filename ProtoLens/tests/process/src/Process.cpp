@@ -22,6 +22,29 @@ ProcessRunner::ProcessRunner(std::string_view executable) : executable_(executab
     }
 }
 
+/**
+ * @brief Append one output chunk to the selected stream buffer.
+ * @param bytes Borrowed data supplied by reproc.
+ * @param size Number of bytes in the chunk.
+ * @param context Destination string kept alive until reproc_run_ex returns.
+ * @return Zero on success or REPROC_ENOMEM if appending fails.
+ */
+static int Capture(REPROC_STREAM, const std::uint8_t* bytes, std::size_t size, void* context) noexcept
+{
+    try
+    {
+        if (size)
+        {
+            static_cast<std::string*>(context)->append(reinterpret_cast<const char*>(bytes), size);
+        }
+        return 0;
+    }
+    catch (...)
+    {
+        return REPROC_ENOMEM;
+    }
+}
+
 ProcessResult ProcessRunner::Run(std::span<const char* const> arguments) const
 {
     if (std::ranges::contains(arguments, nullptr))
@@ -33,28 +56,10 @@ ProcessResult ProcessRunner::Run(std::span<const char* const> arguments) const
     argv.append_range(arguments);
     argv.push_back(nullptr);
 
-    // reproc drains both streams before returning. Never unwind through the C callback.
-    static constexpr auto capture = [](REPROC_STREAM, const std::uint8_t* bytes, std::size_t size,
-                                       void* context) noexcept -> int
-    {
-        try
-        {
-            if (size)
-            {
-                static_cast<std::string*>(context)->append(reinterpret_cast<const char*>(bytes), size);
-            }
-            return 0;
-        }
-        catch (...)
-        {
-            return REPROC_ENOMEM;
-        }
-    };
-
     reproc_options options{};
     options.deadline = 10'000;
     ProcessResult result{};
-    result.code = reproc_run_ex(argv.data(), options, {capture, &result.out}, {capture, &result.err});
+    result.code = reproc_run_ex(argv.data(), options, {Capture, &result.out}, {Capture, &result.err});
     if (result.code < 0)
     {
         throw std::runtime_error(reproc_strerror(result.code));

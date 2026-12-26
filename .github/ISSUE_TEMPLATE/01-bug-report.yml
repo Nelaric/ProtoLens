@@ -1,0 +1,61 @@
+# Copyright (c) 2026 Nelaric Contributors
+name: Bug report | 缺陷报告
+description: Report a reproducible problem in ProtoLens, its build or tests. | 报告 ProtoLens、构建或测试中可复现的问题。
+title: '[Bug | 缺陷]: '
+body:
+  - type: markdown
+    attributes:
+      value: Search existing issues first. English and Chinese are welcome. Use synthetic or redacted input. | 请先搜索已有 Issue。欢迎使用中文或英文。请用合成或脱敏数据复现。
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem | 问题描述
+      description: What is broken? Link to the affected file or documentation page if relevant. | 哪部分出现问题？如有相关文件或文档页面，请附上链接。
+      placeholder: A concise description of the problem. | 简要描述问题。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction steps | 复现步骤
+      description: Give the working directory, exact commands and minimal input. Preserve quoting and empty arguments. | 给出工作目录、完整命令和最小输入，保留引号和空参数。
+      placeholder: |-
+        1. Set up ... | 准备环境……
+        2. Run ... | 执行操作……
+        3. Observe ... | 观察结果……
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior | 预期行为
+      placeholder: What should happen? | 预期会发生什么？
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior | 实际行为
+      placeholder: Include stdout, stderr and exit code when applicable. | 如适用，请分别列出标准输出、标准错误和退出码。
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment | 环境信息
+      description: Include the commit and OS. For build problems, add tool versions and build profile. | 请提供提交号和操作系统。构建问题请补充工具版本和构建配置。
+      placeholder: |-
+        ProtoLens commit | 提交号：
+        mcpp and MSVC versions | mcpp 和 MSVC 版本：
+        Operating system | 操作系统：
+        Build profile (dev or release) | 构建配置（dev 或 release）：
+        Affected component | 受影响组件：
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Logs and supporting evidence | 日志与补充材料
+      description: Attach redacted logs or synthetic hex samples. Remove credentials and private traffic. | 可附脱敏日志或合成的十六进制样本。请移除凭据和私人通信内容。
+    validations:
+      required: false

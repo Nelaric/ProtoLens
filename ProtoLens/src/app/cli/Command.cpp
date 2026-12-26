@@ -19,7 +19,7 @@ CommandContext::CommandContext(std::ostream& out, std::ostream& err) : out_(out)
 
 CommandContext CommandContext::WithOptions(GlobalOptions options) const
 {
-    auto child = *this;
+    CommandContext child = *this;
     child.options_ = options;
     return child;
 }
@@ -55,7 +55,7 @@ CommandSpec::CommandSpec(std::initializer_list<std::string_view> path, std::stri
     {
         throw std::invalid_argument("Provide the selector name and its match rule together");
     }
-    for (const auto word : path)
+    for (const std::string_view word : path)
     {
         path_.emplace_back(word);
         if (!name_.empty())
@@ -93,7 +93,7 @@ int CommandSpec::Priority() const
 
 std::optional<Tokens> CommandSpec::MatchPath(Tokens request) const
 {
-    for (const auto& word : path_)
+    for (const CliName& word : path_)
     {
         if (request.empty() || request.front().kind != TokenKind::Word || request.front().raw != word.View())
         {
@@ -119,12 +119,13 @@ const CommandSpec& Command::Spec() const
 
 CommandResult Command::TryHandle(Tokens request, const CommandContext& context) const
 {
-    const auto suffix = Match(request, context);
+    const std::optional<Tokens> suffix = Match(request, context);
     if (!suffix)
     {
         return Pass{};
     }
     // Only selection can yield Pass. A matched handler cannot ask for a retry.
-    return std::visit([](auto outcome) -> CommandResult { return outcome; }, HandleMatched(*suffix, context));
+    return std::visit([]<class TOutcome>(TOutcome outcome) -> CommandResult { return outcome; },
+                      HandleMatched(*suffix, context));
 }
 } // namespace protolens::cli

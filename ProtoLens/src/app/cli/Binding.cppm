@@ -134,7 +134,7 @@ public:
                     // A valid prefix must not overwrite the field if trailing text remains.
                     int parsed{};
                     // A complete conversion must end exactly at the view boundary.
-                    const auto end = text.data() + text.size();
+                    const char* const end = text.data() + text.size();
                     const auto [next, error] = std::from_chars(text.data(), end, parsed);
                     if (error != std::errc{} || next != end || !range.Contains(parsed))
                     {
@@ -223,7 +223,8 @@ public:
         {
             RequireMember(member);
             // Own the mapping beyond the initializer list's lifetime.
-            std::map<std::string, T, std::less<>> table;
+            using ChoiceTable = std::map<std::string, T, std::less<>>;
+            ChoiceTable table;
             // Even an omitted option must select one of the declared values.
             bool hasDefault = false;
             for (const auto& [name, value] : choices)
@@ -242,7 +243,7 @@ public:
                 [member, table = std::move(table)](TOptions& values, std::string_view text)
                 {
                     // Transparent lookup avoids making a temporary owning string.
-                    const auto found = table.find(text);
+                    const typename ChoiceTable::const_iterator found = table.find(text);
                     if (found == table.end())
                     {
                         return false;
@@ -361,17 +362,17 @@ private:
                 throw std::invalid_argument("Conflicting option --" + std::string(option.Name()));
             }
         };
-        for (const auto& option : GlobalOptions::Definitions())
+        for (const Option& option : GlobalOptions::Definitions())
         {
             reserve(option);
         }
-        for (const auto& field : fields_)
+        for (const Field& field : fields_)
         {
             reserve(field.option);
         }
         // Operand labels are positional and have a separate naming scope.
         std::set<std::string_view> labels;
-        for (const auto& input : operands_)
+        for (const Operand& input : operands_)
         {
             if (!labels.insert(input.name.View()).second)
             {
@@ -434,7 +435,7 @@ public:
         while (!remaining_.empty())
         {
             // The token remains in the instruction while the cursor moves.
-            const auto& token = Consume();
+            const Token& token = Consume();
             switch (token.kind)
             {
             case TokenKind::ShortOptions:
@@ -452,7 +453,7 @@ public:
                     return false;
                 }
                 // The current operand selects a path on this invocation's copy.
-                const auto member = schema.operands_[operand_].member;
+                std::filesystem::path TOptions::*const member = schema.operands_[operand_].member;
                 if (!schema.AssignPath(values.*member, token.raw))
                 {
                     return false;
@@ -502,11 +503,13 @@ private:
     {
         /// Consumption policy of the matched declaration.
         using Kind = typename ParameterSchema<TOptions>::Kind;
+        /// Local option rule in the selected schema.
+        using Field = typename ParameterSchema<TOptions>::Field;
         // Long names use a single iteration. Short letters share the same cursor.
-        auto letters = token.kind == TokenKind::ShortOptions ? token.name : std::string_view{};
+        std::string_view letters = token.kind == TokenKind::ShortOptions ? token.name : std::string_view{};
         // The two disjoint name sets do not change while walking a short group.
-        const auto flags = GlobalOptions::Definitions();
-        const auto& fields = schema.fields_;
+        const std::span<const Option> flags = GlobalOptions::Definitions();
+        const std::vector<Field>& fields = schema.fields_;
         do
         {
             // Zero selects long-name matching in both tables.
@@ -517,7 +520,7 @@ private:
             }
             // Use the same spelling policy for global and command-local options.
             const auto matches = [&](const Option& option) { return option.Matches(token.name, alias); };
-            const auto global = std::ranges::find_if(flags, matches);
+            const std::span<const Option>::iterator global = std::ranges::find_if(flags, matches);
             if (global != flags.end())
             {
                 if (token.inlineValue || !globals.Apply(global->Alias(), false))
@@ -528,7 +531,8 @@ private:
             }
 
             // Only a local option can take an attached or separate value.
-            const auto field = std::ranges::find_if(fields, [&](const auto& entry) { return matches(entry.option); });
+            const typename std::vector<Field>::const_iterator field =
+                std::ranges::find_if(fields, matches, &Field::option);
             if (field == fields.end())
             {
                 return false;
@@ -542,14 +546,14 @@ private:
                 continue;
             }
             // Long and short spellings share a single occurrence bit.
-            const auto index = static_cast<std::size_t>(field - fields.begin());
+            const std::size_t index = static_cast<std::size_t>(field - fields.begin());
             if (seen_[index] && field->kind != Kind::List)
             {
                 return false;
             }
             seen_[index] = true;
             // A value-taking letter owns the entire suffix, including h or y.
-            const auto value =
+            const std::optional<std::string_view> value =
                 TakeValue(letters.empty() ? token.inlineValue : std::optional{letters}, field->kind == Kind::Integer);
             return value && field->assign(values, *value);
         } while (!letters.empty());

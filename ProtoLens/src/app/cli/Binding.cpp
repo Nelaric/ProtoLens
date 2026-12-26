@@ -19,7 +19,7 @@ ArgumentBinder::ArgumentBinder(std::span<const Token> tokens) : remaining_(token
 
 const Token& ArgumentBinder::Consume()
 {
-    const auto& token = remaining_.front();
+    const Token& token = remaining_.front();
     remaining_ = remaining_.subspan(1);
     return token;
 }
@@ -28,7 +28,7 @@ std::optional<std::span<const Token>> ArgumentBinder::ReadGlobals(GlobalOptions&
 {
     while (!remaining_.empty())
     {
-        const auto& token = remaining_.front();
+        const Token& token = remaining_.front();
         if (token.kind == TokenKind::ShortOptions)
         {
             // All global spellings are switches, so no letter can consume the tail.
@@ -42,8 +42,8 @@ std::optional<std::span<const Token>> ArgumentBinder::ReadGlobals(GlobalOptions&
         }
         else if (token.kind == TokenKind::LongOption)
         {
-            const auto flags = GlobalOptions::Definitions();
-            const auto flag = std::ranges::find(flags, token.name, &Option::Name);
+            const std::span<const Option> flags = GlobalOptions::Definitions();
+            const std::span<const Option>::iterator flag = std::ranges::find(flags, token.name, &Option::Name);
             if (token.inlineValue || flag == flags.end() || !globals.Apply(flag->Alias(), true))
             {
                 return std::nullopt;
@@ -65,7 +65,7 @@ std::optional<std::string_view> ArgumentBinder::TakeValue(std::optional<std::str
         return attached;
     }
     // Only the numeric converter can distinguish a negative value from a flag.
-    const auto kind = remaining_.front().kind;
+    const TokenKind kind = remaining_.front().kind;
     if (kind == TokenKind::Word || (numeric && kind == TokenKind::ShortOptions))
     {
         return Consume().raw;
