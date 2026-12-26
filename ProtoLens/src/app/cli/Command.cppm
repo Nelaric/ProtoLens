@@ -12,7 +12,7 @@ import std;
 import protolens.cli.argument_parser;
 import protolens.cli.parameters;
 
-export namespace protolens::cli
+namespace protolens::cli
 {
 /**
  * @brief A path or selector mismatch that permits another node to inspect
@@ -20,7 +20,7 @@ export namespace protolens::cli
  * @invariant No action has run and the next handler sees the original
  * token span.
  */
-struct Pass
+export struct Pass
 {
 };
 
@@ -29,7 +29,7 @@ struct Pass
  * @invariant The chain stops silently. Any partially bound invocation
  * state is unusable.
  */
-struct Discarded
+export struct Discarded
 {
 };
 
@@ -39,7 +39,7 @@ struct Discarded
  * remains safe after command-local fields expire. An execution error never
  * permits another handler to retry the same instruction.
  */
-struct Handled
+export struct Handled
 {
     /// Empty on success. The application reports nonempty messages once.
     std::string error{};
@@ -50,13 +50,13 @@ struct Handled
  * advances to the next handler. Handled and Discarded terminate dispatch
  * regardless of whether any text was written.
  */
-using CommandResult = std::variant<Pass, Discarded, Handled>;
+export using CommandResult = std::variant<Pass, Discarded, Handled>;
 
 /// The only valid outcomes after a node has accepted its request.
-using TerminalResult = std::variant<Discarded, Handled>;
+export using TerminalResult = std::variant<Discarded, Handled>;
 
 /// Read-only view into one ParsedInstruction.
-using Tokens = std::span<const Token>;
+export using Tokens = std::span<const Token>;
 
 /**
  * @brief Invocation-local flags and borrowed output channels.
@@ -64,7 +64,7 @@ using Tokens = std::span<const Token>;
  * identity. The caller synchronizes access to streams across simultaneous
  * calls.
  */
-class CommandContext final
+export class CommandContext final
 {
 public:
     /**
@@ -113,12 +113,15 @@ private:
     std::ostream& err_;
 };
 
+/// Base handler that can construct a root command specification.
+export class Command;
+
 /**
  * @brief Immutable routing information and summary for one command.
  * @invariant Ordinary paths are nonempty. A selector name and its
  * predicate occur together. The chain checks identity across all nodes.
  */
-class CommandSpec final
+export class CommandSpec final
 {
 public:
     /// Pure test on the borrowed suffix. False allows another node to try.

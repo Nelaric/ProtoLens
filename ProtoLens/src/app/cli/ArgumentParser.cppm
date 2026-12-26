@@ -23,7 +23,7 @@ import std;
  * synchronously. The application supplies argument storage and streams,
  * reports final errors and maps outcomes to process exit codes.
  */
-export namespace protolens::cli
+namespace protolens::cli
 {
 /**
  * @brief Syntax known before command selection.
@@ -31,8 +31,7 @@ export namespace protolens::cli
  * this instruction. A short group stays intact because a value-taking
  * option may own the rest of the group.
  */
-enum class TokenKind
-{
+export enum class TokenKind {
     /// Ordinary argument, including an empty string or a single dash.
     Word,
     /// Unsplit group or possible signed value, such as -ty or -5.
@@ -54,7 +53,7 @@ enum class TokenKind
  * @invalidates Releasing or relocating the backing characters invalidates
  * the views. Changing the characters can invalidate their classification.
  */
-struct Token
+export struct Token
 {
     /// Interpretation at this position, including separator state.
     TokenKind kind;
@@ -66,11 +65,14 @@ struct Token
     std::optional<std::string_view> inlineValue{};
 };
 
+/// Lexical analyzer that constructs validated instructions.
+export class ArgumentParser;
+
 /**
  * @brief Immutable token sequence produced by one lexical pass.
  * @invariant Only the parser builds tokens. Text belongs to the caller.
  */
-class ParsedInstruction final
+export class ParsedInstruction final
 {
 public:
     /**

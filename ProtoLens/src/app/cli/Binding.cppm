@@ -12,10 +12,10 @@ import std;
 import protolens.cli.argument_parser;
 import protolens.cli.parameters;
 
-export namespace protolens::cli
+namespace protolens::cli
 {
 /// One-pass consumer of the schema's private assignment rules.
-class ArgumentBinder;
+export class ArgumentBinder;
 
 /**
  * @brief Immutable defaults and field rules for a registered command.
@@ -24,7 +24,7 @@ class ArgumentBinder;
  * @invariant Assignment targets must be fresh instances of TOptions. Rules
  * remain valid until the owning command is destroyed.
  */
-template <class TOptions> class ParameterSchema final
+export template <class TOptions> class ParameterSchema final
 {
     /// Assignment categories determine suffix consumption and repetition.
     enum class Kind
