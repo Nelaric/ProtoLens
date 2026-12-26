@@ -383,9 +383,8 @@ private:
 
 /**
  * @brief Consume one token span with fresh per-binding cursor state.
- * @details A prefix pass accepts only global options. A suffix pass binds
- * globals and local fields together. Neither pass modifies the
- * instruction.
+ * @details The prefix pass binds global options before the command path.
+ * A suffix may combine local fields and global options.
  * @invariant Use one binder for one pass. Discard partial state on
  * failure.
  */
@@ -414,11 +413,11 @@ public:
      * @tparam TOptions Type of the registered command settings.
      * @param schema Checked rules for this command.
      * @param[in,out] values An independent copy of the initial defaults.
-     * @param[in,out] globals Flags copied from the accepted prefix.
+     * @param[in,out] globals Prefix settings extended for this invocation.
      * @validation BindOption checks each option. The operand index checks
      * arity. Help allows missing operands after checking supplied values.
      * @return True for a complete binding, false on invalid user input.
-     * @failure Discard both working objects. Earlier writes are not undone.
+     * @failure Discard the working copy. Earlier writes are not undone.
      */
     template <class TOptions>
     [[nodiscard]] bool Bind(const ParameterSchema<TOptions>& schema, TOptions& values, GlobalOptions& globals) &&
@@ -478,17 +477,15 @@ private:
     [[nodiscard]] std::optional<std::string_view> TakeValue(std::optional<std::string_view> attached, bool numeric);
 
     /**
-     * @brief Bind one global option before or after the command path.
+     * @brief Bind a global option in either position.
      * @param alias Canonical letter of the matched global option.
      * @param token Original option, including any inline long value.
      * @param[in,out] letters Unconsumed part of a short option group.
-     * @param root Whether the option precedes the command.
-     * @param[in,out] globals Settings shared by both binding phases.
-     * @validation GlobalOptions checks switch scope and thread count.
+     * @param[in,out] globals Settings accumulated in this invocation.
+     * @validation GlobalOptions checks switch conflicts and thread count.
      * @return False if the option or its value is invalid.
      */
-    [[nodiscard]] bool BindGlobal(char alias, const Token& token, std::string_view& letters, bool root,
-                                  GlobalOptions& globals);
+    [[nodiscard]] bool BindGlobal(char alias, const Token& token, std::string_view& letters, GlobalOptions& globals);
 
     /**
      * @brief Resolve one long name or a short group from left to right.
@@ -496,7 +493,7 @@ private:
      * @param token An option consumed from this cursor.
      * @param schema The selected command's immutable declarations.
      * @param[in,out] values Temporary settings receiving field assignments.
-     * @param[in,out] globals Flags used for the current command.
+     * @param[in,out] globals Flags for both sides of the path.
      * @validation Check spelling and duplicates. TakeValue supplies the text
      * and the field owns conversion and range checks.
      * @return True only when the entire option is accepted.
@@ -512,29 +509,26 @@ private:
         using Field = typename ParameterSchema<TOptions>::Field;
         // Long names use a single iteration. Short letters share the same cursor.
         std::string_view letters = token.kind == TokenKind::ShortOptions ? token.name : std::string_view{};
-        // The two disjoint name sets do not change while walking a short group.
-        const std::span<const Option> flags = GlobalOptions::Definitions();
         const std::vector<Field>& fields = schema.fields_;
         do
         {
-            // Zero selects long-name matching in both tables.
+            // Zero selects long-name matching in the command's fields.
             const char alias = letters.empty() ? 0 : letters.front();
             if (!letters.empty())
             {
                 letters.remove_prefix(1);
             }
-            // Use the same spelling policy for global and command-local options.
             const auto matches = [&](const Option& option) { return option.Matches(token.name, alias); };
-            const std::span<const Option>::iterator global = std::ranges::find_if(flags, matches);
-            if (global != flags.end())
+            const std::span<const Option> shared = GlobalOptions::Definitions();
+            const std::span<const Option>::iterator global = std::ranges::find_if(shared, matches);
+            if (global != shared.end())
             {
-                if (!BindGlobal(global->Alias(), token, letters, false, globals))
+                if (global->Alias() == 'V' || !BindGlobal(global->Alias(), token, letters, globals))
                 {
                     return false;
                 }
                 continue;
             }
-
             const typename std::vector<Field>::const_iterator field =
                 std::ranges::find_if(fields, matches, &Field::option);
             if (field == fields.end())

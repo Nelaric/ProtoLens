@@ -64,7 +64,7 @@ CommandResult CommandChain::Dispatch(const ParsedInstruction& instruction, const
     if (exactHelp)
     {
         request = request.subspan(1);
-        if (!flags.Apply('h', false))
+        if (!flags.Apply('h'))
         {
             return Discarded{};
         }

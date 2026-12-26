@@ -121,7 +121,7 @@ public:
 
     /**
      * @brief Publish flags to a child scope without mutating this context.
-     * @param options Accepted prefix or suffix settings.
+     * @param options Validated global flags for this scope.
      * @assumes The binder has checked flag combinations.
      * @return A context borrowing the same application resources.
      */

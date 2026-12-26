@@ -76,7 +76,7 @@ std::span<const Option> GlobalOptions::Definitions()
     return definitions;
 }
 
-bool GlobalOptions::Apply(char alias, bool root)
+bool GlobalOptions::Apply(char alias)
 {
     switch (alias)
     {
@@ -84,10 +84,6 @@ bool GlobalOptions::Apply(char alias, bool root)
         help_ = true;
         break;
     case 'V':
-        if (!root)
-        {
-            return false;
-        }
         version_ = true;
         break;
     case 'v':
@@ -99,7 +95,6 @@ bool GlobalOptions::Apply(char alias, bool root)
     default:
         return false;
     }
-    // Conflicting flags may occur on opposite sides of the command path.
     return !(quiet_ && verbosity_) && !(help_ && version_);
 }
 

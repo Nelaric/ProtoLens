@@ -48,17 +48,40 @@ public:
             return 1;
         }
 
+        const protolens::tests::ProcessResult parent = runner.Run(std::array{"message"});
+        const protolens::tests::ProcessResult child = runner.Run(std::array{"help", "message", "boundary"});
         const protolens::tests::ProcessResult versionHelp = runner.Run(std::array{"help", "version"});
-        if (versionHelp.code != 0 || !versionHelp.err.empty() || !versionHelp.out.contains("ProtoLens version"))
+        if (!root.out.contains("message") || root.out.contains("inspect") || parent.code != 0 || child.code != 0 ||
+            !parent.err.empty() || !child.err.empty() || !parent.out.contains("boundary") ||
+            !child.out.contains("--max-period") || versionHelp.code != 0 || !versionHelp.err.empty() ||
+            !versionHelp.out.contains("Usage") || !versionHelp.out.contains("ProtoLens version"))
         {
-            std::cerr << "Invalid help for the version command.\n";
+            std::cerr << "Unexpected command registration or help page.\n";
             return 1;
         }
-
         const Invocation cases[] = {
+            {{"help", "message"}, 0, parent.out},
+            {{"message", "--help"}, 0, parent.out},
+            {{"message", "boundary", "--help"}, 0, child.out},
+            {{"message", "boundary", "-h"}, 0, child.out},
+            {{"--help", "message", "boundary"}, 0, child.out},
+            {{"message", "boundary", "--format=json", "-j2", "--help"}, 0, child.out},
+            {{"message", "boundary", "--help", "--max-period=1"}, 2, ""},
+            {{"message", "boundary"}, 2, ""},
+            {{"message", "unknown"}, 2, ""},
+            {{"message", "data.bin"}, 2, ""},
+            {{"help", "message", "unknown"}, 2, ""},
+            {{"message", "-j2", "boundary", "data.bin"}, 2, ""},
+            {{"message", "boundary", "--version"}, 2, ""},
+            {{"--version", "message", "boundary"}, 2, ""},
+            {{"message", "boundary", "a", "b"}, 2, ""},
+            {{"-j2", "message", "boundary", "input.bin", "-j3"}, 2, ""},
+            {{"message", "boundary", "--format=csv", "input.bin"}, 2, ""},
+            {{"message", "boundary", "-o", "out", "--output=other", "in"}, 2, ""},
             {{"--help"}, 0, root.out},
             {{"-h"}, 0, root.out},
             {{"help"}, 0, root.out},
+            {{"--help", "help"}, 0, root.out},
             {{"help", "--help"}, 0, root.out},
             {{"-V"}, 0, version.out},
             {{"version"}, 0, version.out},
@@ -80,6 +103,11 @@ public:
             {{"--threads", "2", "help"}, 0, root.out},
             {{"help", "--threads", "2"}, 0, root.out},
             {{"help", "-j2"}, 0, root.out},
+            {{"help", "-v"}, 0, root.out},
+            {{"help", "--quiet"}, 0, root.out},
+            {{"inspect", "--help"}, 2, ""},
+            {{"inspect", "-j2", "input.bin"}, 2, ""},
+            {{"inspect", "input.bin", "--threads=2"}, 2, ""},
             {{"-j2", "help", "--threads", "3"}, 2, ""},
             {{"help", "--version"}, 2, ""},
             {{"--help", "--threads=3"}, 0, root.out},

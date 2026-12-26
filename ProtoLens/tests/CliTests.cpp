@@ -528,26 +528,30 @@ private:
         const cli::CommandChain chain(std::move(nodes));
 
         Check(Invoke(chain, {"--threads=2", "--help"}, engine).output.contains("--threads"));
-        Check(Invoke(chain, {"workers", "-j2", "-h"}, engine).output == "Worker probe\n");
+        Check(Invoke(chain, {"-j2", "-h", "workers"}, engine).output == "Worker probe\n");
         Check(Invoke(chain, {"-j", "2", "--version"}, engine).handled);
         Check(Invoke(chain, {"--threads", "2", "workers", "a", "-j2"}, engine) == discarded);
-        Check(Invoke(chain, {"workers", "a", "--threads=", "-h"}, engine) == discarded);
-        Check(Invoke(chain, {"workers", "a", "-j0"}, engine) == discarded);
-        Check(Invoke(chain, {"workers", "a", "-j2v"}, engine) == discarded);
-        Check(Invoke(chain, {"workers", "a", "--threads", "-2"}, engine) == discarded);
-        Check(Invoke(chain, {"workers", "a", "-j"}, engine) == discarded);
-        Check(Invoke(chain, {"workers", "-j1", "--threads=2", "a"}, engine) == discarded);
+        Check(Invoke(chain, {"--threads=", "-h", "workers"}, engine) == discarded);
+        Check(Invoke(chain, {"-j0", "workers", "a"}, engine) == discarded);
+        Check(Invoke(chain, {"-j2v", "workers", "a"}, engine) == discarded);
+        Check(Invoke(chain, {"--threads", "-2", "workers", "a"}, engine) == discarded);
+        Check(Invoke(chain, {"-j", "workers", "a"}, engine) == discarded);
+        Check(Invoke(chain, {"-j1", "--threads=2", "workers", "a"}, engine) == discarded);
+        Check(Invoke(chain, {"-h", "workers", "-j2"}, engine).output == "Worker probe\n");
         Check(Invoke(chain, {"-vj3", "inspect", "a"}, engine) == silentSuccess);
         Check(recording.last.input == "a" && recording.flags.ThreadCount() == 3 && recording.flags.Verbosity() == 1);
         Check(Invoke(chain, {"inspect", "--", "-j3"}, engine) == silentSuccess);
         Check(recording.last.input == "-j3" && !recording.flags.ThreadCount());
         Check(!engine);
+        Check(Invoke(chain, {"workers", "-j2", "a"}, engine).output == "2");
+        Check(Invoke(chain, {"workers", "a", "--threads", "2"}, engine).output == "2");
+        Check(Invoke(chain, {"workers", "a", "--threads=2"}, engine).output == "2");
 
         Check(Invoke(chain, {"--threads", "1", "workers", "a"}, engine).output == "1");
         Check(engine && engine->ThreadCount() == 1);
-        Check(Invoke(chain, {"workers", "a", "-j", "2"}, engine).output == "2");
-        Check(Invoke(chain, {"workers", "a", "--threads=2"}, engine).output == "2");
-        Check(Invoke(chain, {"workers", "a", "--threads=0"}, engine) == discarded);
+        Check(Invoke(chain, {"-j", "2", "workers", "a"}, engine).output == "2");
+        Check(Invoke(chain, {"--threads=2", "workers", "a"}, engine).output == "2");
+        Check(Invoke(chain, {"workers", "a", "-j0"}, engine) == discarded);
         Check(engine->ThreadCount() == 2);
         Check(Invoke(chain, {"workers", "a"}, engine).output == std::to_string(AnalysisEngine::DefaultThreadCount()));
     }
@@ -609,7 +613,9 @@ private:
         Check(last.text && last.yes && last.output == "out" && calls == 3);
 
         Check(Invoke(chain, {"export", "a.bin", "-vty"}) == silentSuccess);
-        Check(last.text && last.yes && global.Verbosity() == 1);
+        Check(Invoke(chain, {"export", "-tv", "a.bin"}) == silentSuccess);
+        Check(Invoke(chain, {"export", "-tj2", "a.bin"}) == silentSuccess);
+        Check(calls == 6);
         Check(Invoke(chain, {"-v", "export", "a.bin", "-ty"}) == silentSuccess);
         Check(last.text && last.yes && global.Verbosity() == 1);
         // The suffix of -o belongs to the path even when it spells a recognized local or global switch.
@@ -656,7 +662,7 @@ private:
         Check(Invoke(chain, {"inspect", "a", "-n", "20"}) == silentSuccess && last.limit == 20);
         Check(Invoke(chain, {"inspect", "a", "--limit=20"}) == silentSuccess && last.limit == 20);
         Check(Invoke(chain, {"inspect", "--limit", "20", "a"}) == silentSuccess && last.limit == 20);
-        Check(Invoke(chain, {"inspect", "-vn", "1", "/tmp/a=b"}) == silentSuccess);
+        Check(Invoke(chain, {"-v", "inspect", "-n", "1", "/tmp/a=b"}) == silentSuccess);
         Check(last.limit == 1 && last.input == "/tmp/a=b" && global.Verbosity() == 1);
         Check(Invoke(chain, {"-vv", "inspect", "-vn20", "C:\\input file.bin", "--offset", "-5", "--format=json",
                              "--label=", "--tag", "first", "--tag=a=b"}) == silentSuccess);
@@ -715,19 +721,24 @@ private:
         Check(Invoke(chain, {"help"}) == root);
         Check(root.output == page);
         const Response local = Invoke(chain, {"help", "inspect"});
-        Check(local == Invoke(chain, {"inspect", "-h"}));
-        Check(local == Invoke(chain, {"inspect", "--help"}));
+        Check(local == Invoke(chain, {"-h", "inspect"}));
+        Check(local == Invoke(chain, {"--help", "inspect"}));
+        Check(Invoke(chain, {"inspect", "-h"}) == local);
+        Check(Invoke(chain, {"inspect", "--help"}) == local);
         Check(local.output == InspectCommand::helpText);
         Check(local.output.contains(std::format("schema  {}", spec.Description())));
-        Check(Invoke(chain, {"inspect", "--offset=-101", "--help"}) == local);
-        Check(Invoke(chain, {"inspect", "--limit=0", "--help"}) == discarded);
-        const Response help = Invoke(chain, {"inspect", "schema", "--help"});
+        Check(Invoke(chain, {"--help", "inspect", "--offset=-101"}) == local);
+        Check(Invoke(chain, {"--help", "inspect", "--limit=0"}) == discarded);
+        const Response help = Invoke(chain, {"--help", "inspect", "schema"});
         Check(help.handled && !help.failure && help.diagnostics.empty() && help.output.contains("Inspect the schema"));
         Check(help.output.find("--limit") != std::string::npos && help.output.find("default 100") != std::string::npos);
         Check(help.output.find("text|json") != std::string::npos);
         Check(Invoke(chain, {"help", "inspect", "schema"}) == help);
+        Check(Invoke(chain, {"-h", "inspect", "schema"}) == help);
+        Check(Invoke(chain, {"-h", "inspect", "--unknown"}) == discarded);
+        Check(Invoke(chain, {"inspect", "-j2", "schema", "data"}) == discarded);
+        Check(Invoke(chain, {"inspect", "schema", "-j2", "data", "-j3"}) == discarded);
         Check(Invoke(chain, {"inspect", "schema", "-h"}) == help);
-        Check(Invoke(chain, {"inspect", "--unknown", "-h"}) == discarded);
         Check(Invoke(chain, {"help", "inspect", "missing"}) == discarded);
         Check(Invoke(chain, {"inspection", "a"}) == discarded);
         Check(Invoke(chain, {"Inspect", "a"}) == discarded);
@@ -743,7 +754,7 @@ private:
             Check(parent.last.input == name);
         }
         Check(parent.calls == 3 && calls == 1);
-        Check(Invoke(chain, {"inspect", "schema", "--help"}) == help);
+        Check(Invoke(chain, {"--help", "inspect", "schema"}) == help);
     }
 
     /**
@@ -817,10 +828,14 @@ private:
         nodes.push_back(std::make_unique<DiagnosticCommand>());
         const cli::CommandChain chain(std::move(nodes), "Commands\n  inspect\n");
         Check(Invoke(chain, {"inspect", "file"}) == Response{true, "Result", "Reading\n"});
-        Check(Invoke(chain, {"inspect", "file", "-v"}) == Response{true, "Result", "Reading\nDetails\n"});
-        Check(Invoke(chain, {"-v", "inspect", "--verbose", "file"}) ==
+        Check(Invoke(chain, {"-v", "inspect", "file"}) == Response{true, "Result", "Reading\nDetails\n"});
+        Check(Invoke(chain, {"-v", "--verbose", "inspect", "file"}) ==
               Response{true, "Result", "Reading\nDetails\nTrace\n"});
+        Check(Invoke(chain, {"-q", "inspect", "file"}) == Response{true, "Result", ""});
+        Check(Invoke(chain, {"inspect", "file", "-v"}) == Response{true, "Result", "Reading\nDetails\n"});
+        Check(Invoke(chain, {"inspect", "--verbose", "file"}) == Response{true, "Result", "Reading\nDetails\n"});
         Check(Invoke(chain, {"inspect", "file", "-q"}) == Response{true, "Result", ""});
+        Check(Invoke(chain, {"inspect", "--quiet", "file"}) == Response{true, "Result", ""});
         Check(Invoke(chain, {"--quiet", "inspect", "missing"}) ==
               Response{true, "", "", protolens::ErrorTraits<ReadFailed>::Id});
         Check(Invoke(chain, {"--verbose", "inspect", "--unknown"}) == discarded);
