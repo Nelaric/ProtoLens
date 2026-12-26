@@ -1,0 +1,17 @@
+# Copyright (c) 2026 Nelaric Contributors
+
+required-version = "==0.11.13"
+target-version = "py312"
+line-length = 120
+src = ["Scripts", "Scripts/CI"]
+include = ["*.py"]
+force-exclude = true
+
+[format]
+indent-style = "space"
+quote-style = "double"
+line-ending = "lf"
+skip-magic-trailing-comma = false
+
+[lint]
+select = ["E4", "E7", "E9", "F", "I"]
