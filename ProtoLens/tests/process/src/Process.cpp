@@ -1,0 +1,64 @@
+﻿// Copyright (c) 2026 Nelaric Contributors
+
+/**
+ * @file
+ * @brief Pass argument boundaries and independent output sinks to reproc.
+ * @details The library headers stay inside this implementation unit.
+ */
+module;
+#include <reproc/run.h>
+
+module protolens.process;
+
+import std;
+
+namespace protolens::tests
+{
+ProcessRunner::ProcessRunner(std::string_view executable) : executable_(executable)
+{
+    if (executable_.empty() || executable_.contains('\0'))
+    {
+        throw std::invalid_argument("Expected a non-empty executable path without embedded nulls");
+    }
+}
+
+ProcessResult ProcessRunner::Run(std::span<const char* const> arguments) const
+{
+    if (std::ranges::contains(arguments, nullptr))
+    {
+        throw std::invalid_argument("A null argument would truncate the command line");
+    }
+
+    std::vector<const char*> argv{executable_.c_str()};
+    argv.append_range(arguments);
+    argv.push_back(nullptr);
+
+    // reproc drains both streams before returning. Never unwind through the C callback.
+    static constexpr auto capture = [](REPROC_STREAM, const std::uint8_t* bytes, std::size_t size,
+                                       void* context) noexcept -> int
+    {
+        try
+        {
+            if (size)
+            {
+                static_cast<std::string*>(context)->append(reinterpret_cast<const char*>(bytes), size);
+            }
+            return 0;
+        }
+        catch (...)
+        {
+            return REPROC_ENOMEM;
+        }
+    };
+
+    reproc_options options{};
+    options.deadline = 10'000;
+    ProcessResult result{};
+    result.code = reproc_run_ex(argv.data(), options, {capture, &result.out}, {capture, &result.err});
+    if (result.code < 0)
+    {
+        throw std::runtime_error(reproc_strerror(result.code));
+    }
+    return result;
+}
+} // namespace protolens::tests

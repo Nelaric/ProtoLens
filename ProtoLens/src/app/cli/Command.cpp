@@ -1,0 +1,130 @@
+﻿// Copyright (c) 2026 Nelaric Contributors
+
+/**
+ * @file
+ * @brief Resolve node identity, preserve token views and enforce terminal
+ * results.
+ */
+module protolens.cli.command;
+
+import std;
+import protolens.cli.argument_parser;
+import protolens.cli.parameters;
+
+namespace protolens::cli
+{
+CommandContext::CommandContext(std::ostream& out, std::ostream& err) : out_(out), err_(err)
+{
+}
+
+CommandContext CommandContext::WithOptions(GlobalOptions options) const
+{
+    auto child = *this;
+    child.options_ = options;
+    return child;
+}
+
+const GlobalOptions& CommandContext::Options() const
+{
+    return options_;
+}
+
+std::ostream& CommandContext::Output() const
+{
+    return out_;
+}
+
+void CommandContext::Log(std::string_view message, unsigned level) const
+{
+    if (!options_.Quiet() && options_.Verbosity() >= level)
+    {
+        err_ << message << '\n';
+    }
+}
+
+CommandSpec::CommandSpec(std::initializer_list<std::string_view> path, std::string description,
+                         std::optional<int> priority, std::string selector, Predicate matches)
+    : description_(std::move(description)), priority_(priority.value_or(static_cast<int>(path.size()))),
+      selector_(std::move(selector)), matches_(std::move(matches))
+{
+    if (!path.size() || *path.begin() == "help")
+    {
+        throw std::invalid_argument("Missing or reserved command path");
+    }
+    if (static_cast<bool>(matches_) != !selector_.empty())
+    {
+        throw std::invalid_argument("Provide the selector name and its match rule together");
+    }
+    for (const auto word : path)
+    {
+        path_.emplace_back(word);
+        if (!name_.empty())
+        {
+            name_ += ' ';
+        }
+        name_ += word;
+    }
+}
+
+std::string_view CommandSpec::Name() const
+{
+    return name_;
+}
+
+std::string_view CommandSpec::Description() const
+{
+    return description_;
+}
+
+std::string_view CommandSpec::Selector() const
+{
+    return selector_;
+}
+
+std::size_t CommandSpec::Depth() const
+{
+    return path_.size();
+}
+
+int CommandSpec::Priority() const
+{
+    return priority_;
+}
+
+std::optional<Tokens> CommandSpec::MatchPath(Tokens request) const
+{
+    for (const auto& word : path_)
+    {
+        if (request.empty() || request.front().kind != TokenKind::Word || request.front().raw != word.View())
+        {
+            return std::nullopt;
+        }
+        request = request.subspan(1);
+    }
+    if (matches_ && !matches_(request))
+    {
+        return std::nullopt;
+    }
+    return request;
+}
+
+Command::Command(CommandSpec spec) : spec_(std::move(spec))
+{
+}
+
+const CommandSpec& Command::Spec() const
+{
+    return spec_;
+}
+
+CommandResult Command::TryHandle(Tokens request, const CommandContext& context) const
+{
+    const auto suffix = Match(request, context);
+    if (!suffix)
+    {
+        return Pass{};
+    }
+    // Only selection can yield Pass. A matched handler cannot ask for a retry.
+    return std::visit([](auto outcome) -> CommandResult { return outcome; }, HandleMatched(*suffix, context));
+}
+} // namespace protolens::cli

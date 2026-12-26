@@ -1,0 +1,104 @@
+﻿// Copyright (c) 2026 Nelaric Contributors
+
+/**
+ * @file
+ * @brief Built-in nodes for constant help pages and version queries.
+ * @details Each scope owns a HelpCommand. The page has static storage,
+ * so display needs neither a registry pointer nor an action callback.
+ */
+export module protolens.cli.commands.builtins;
+
+import std;
+import protolens.cli.command;
+
+export namespace protolens::cli
+{
+/**
+ * @brief Display one scope's complete, immutable console help page.
+ * @invariant Text outlives the node. Streams are borrowed only while
+ * writing.
+ */
+class HelpCommand final : public Command
+{
+public:
+    /// Root page for a registry containing only the built-in commands.
+    static constexpr std::string_view RootText = R"(ProtoLens
+
+Usage
+  ProtoLens [options] <command> [arguments]
+  ProtoLens help [command ...]
+  ProtoLens --version
+
+Commands
+  help  Show program or command help
+
+Global options
+  -h, --help  Show help without running the command
+  -V, --version  Show the program version
+  -v, --verbose  Increase diagnostic detail (repeatable)
+  -q, --quiet  Suppress optional diagnostics
+)";
+
+    /**
+     * @brief Associate a command scope with its own page.
+     * @param text Complete help page including the final newline.
+     * @pre Text refers to a string literal with static storage duration.
+     * @validation Reject an empty page before publishing the node.
+     * @throws std::invalid_argument If the page is empty.
+     */
+    explicit HelpCommand(std::string_view text);
+
+    /**
+     * @brief Display the same page for explicit and local help requests.
+     * @param context Result channel of the current invocation.
+     * @pre The caller has accepted the request and checked supplied options.
+     * @return Handled without running an application action.
+     * @failure The application observes any stream error or exception.
+     */
+    [[nodiscard]] Handled Show(const CommandContext& context) const;
+
+private:
+    /**
+     * @brief Accept empty requests and root help aliases.
+     * @param request Tokens following the leading global flags.
+     * @param context Invocation state, unused until the handler runs.
+     * @validation Accept only the exact aliases of the root page.
+     * @return An engaged span for root help. Named paths pass to the chain.
+     */
+    [[nodiscard]] std::optional<Tokens> Match(Tokens request, const CommandContext& context) const override;
+
+    /**
+     * @brief Distinguish an empty invocation from flags missing a target.
+     * @param suffix Matched root request.
+     * @param context Prefix flags and caller's streams.
+     * @validation Verbose or quiet alone still requires a command.
+     * @return Discarded for incomplete input, otherwise the result of Show.
+     */
+    [[nodiscard]] TerminalResult HandleMatched(Tokens suffix, const CommandContext& context) const override;
+
+    /// Borrowed literal containing the entire page for this scope.
+    const std::string_view text_;
+};
+
+/// Root-only version request. No argument or stream survives dispatch.
+class VersionCommand final : public Command
+{
+private:
+    /**
+     * @brief Claim every root version request, including malformed ones.
+     * @param request Unconsumed path, possibly empty.
+     * @param context Prefix flags checked by ArgumentBinder.
+     * @return The path for a version request, otherwise no match.
+     */
+    [[nodiscard]] std::optional<Tokens> Match(Tokens request, const CommandContext& context) const override;
+
+    /**
+     * @brief Report the development version for an exact request.
+     * @param suffix Remaining arguments after the version flag.
+     * @param context Borrowed output channel.
+     * @validation Rejects any trailing tokens before writing.
+     * @return Discarded on trailing input, otherwise Handled.
+     */
+    [[nodiscard]] TerminalResult HandleMatched(Tokens suffix, const CommandContext& context) const override;
+};
+} // namespace protolens::cli

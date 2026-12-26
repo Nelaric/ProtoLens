@@ -1,0 +1,22 @@
+# Copyright (c) 2026 Nelaric Contributors
+[package]
+name = "ProtoLens"
+version = "0.1.0"
+standard = "c++23"
+
+[toolchain]
+windows = "msvc@system"
+
+[dependencies]
+taskflow.taskflow = "4.1.0"
+
+[dev-dependencies]
+protolens.process = { path = "tests/process" }
+
+[target.'cfg(compiler = "msvc")'.build]
+cxxflags = ["/W4", "/permissive-", "/Zc:__cplusplus"]
+# cl embeds debug information in the objects. CLion needs the linked PDB.
+ldflags = ["/DEBUG:FULL", "/INCREMENTAL:NO"]
+
+[target.'cfg(any(compiler = "gcc", compiler = "llvm"))'.build]
+cxxflags = ["-Wall", "-Wextra", "-Wpedantic"]
