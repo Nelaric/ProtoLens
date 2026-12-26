@@ -118,6 +118,6 @@ TerminalResult VersionCommand::HandleMatched(Tokens suffix, const CommandContext
     {
         return HelpCommand("Show the program version.\n\nUsage\n  ProtoLens version\n").Show(context);
     }
-    return WritePage(context, "ProtoLens v0.1.2\n");
+    return WritePage(context, "ProtoLens v0.2.0\n");
 }
 } // namespace protolens::cli

@@ -2,68 +2,104 @@
 
 /**
  * @file
- * @brief Read unsigned wire values and apply a checked signed bias.
+ * @brief Read fixed and variable wire fields before applying signed bias.
  */
 module protolens.analysis.message.boundary.length.decoder;
 
 import std;
-import protolens.analysis.message.boundary.hypothesis;
-
 namespace protolens::analysis::message::boundary
 {
-DecodedRecord DecodeRecord(std::span<const std::byte> data, std::uint64_t remaining, const LengthFieldRule& rule,
-                           std::uint64_t limit) noexcept
+DecodedField FixedIntegerField::Decode(std::span<const std::byte> bytes, std::uint64_t remaining) const noexcept
 {
-    const std::uint32_t width = Width(rule.encoding);
-    const std::uint64_t required = static_cast<std::uint64_t>(rule.offset) + width;
+    const std::uint32_t width = FixedIntegerField::Width(encoding);
+    const std::uint64_t required = static_cast<std::uint64_t>(offset) + width;
     if (required > remaining)
     {
         return {RecordStatus::Truncated};
     }
-    if (required > data.size())
+    if (required > bytes.size())
     {
         return {RecordStatus::NeedMoreData};
     }
-    const std::byte* field = data.data() + rule.offset;
-    const bool big = rule.encoding == IntegerEncoding::UInt16BE || rule.encoding == IntegerEncoding::UInt32BE;
+    const std::byte* data = bytes.data() + offset;
+    const bool big = encoding == IntegerEncoding::UInt16BE || encoding == IntegerEncoding::UInt32BE;
     std::uint32_t value = 0;
     for (std::uint32_t i = 0; i < width; ++i)
     {
-        value = (value << 8) | std::to_integer<unsigned>(field[big ? i : width - i - 1]);
+        value = (value << 8) | std::to_integer<unsigned>(data[big ? i : width - i - 1]);
     }
-    // The product of two 32-bit factors always fits. Subtract the
-    // unsigned magnitude so even INT64_MIN is handled without negation.
-    std::uint64_t length = static_cast<std::uint64_t>(value) * rule.unit;
-    if (rule.unit == 0)
+    return {RecordStatus::Complete, value, width};
+}
+
+DecodedField VarIntField::Decode(std::span<const std::byte> bytes, std::uint64_t remaining) const noexcept
+{
+    std::uint32_t value = 0;
+    for (std::uint32_t i = 0; i < MaxFieldWidth; ++i)
     {
-        return {RecordStatus::InvalidLength, 0, value};
+        const std::uint64_t position = static_cast<std::uint64_t>(offset) + i;
+        if (position >= remaining)
+        {
+            return {RecordStatus::Truncated};
+        }
+        if (position >= bytes.size())
+        {
+            return {RecordStatus::NeedMoreData};
+        }
+        const std::uint32_t byte = std::to_integer<unsigned>(bytes[position]);
+        if (i == MaxFieldWidth - 1)
+        {
+            if (byte & 128)
+            {
+                return {RecordStatus::InvalidEncoding};
+            }
+            if (byte > 15)
+            {
+                return {RecordStatus::Overflow};
+            }
+        }
+        value |= (byte & 127) << (7 * i);
+        if (!(byte & 128))
+        {
+            if (i && !byte)
+            {
+                return {RecordStatus::InvalidEncoding};
+            }
+            return {RecordStatus::Complete, value, i + 1};
+        }
     }
-    if (rule.bias < 0)
+    return {RecordStatus::InvalidEncoding};
+}
+
+RecordMeasure LengthFormula::Evaluate(DecodedField field, std::uint32_t offset) const noexcept
+{
+    if (field.status != RecordStatus::Complete)
     {
-        const std::uint64_t amount = 0uLL - static_cast<std::uint64_t>(rule.bias);
+        return {field.status};
+    }
+    const std::uint64_t required = static_cast<std::uint64_t>(offset) + field.width;
+    if (!field.width || !unit)
+    {
+        return {RecordStatus::InvalidLength, 0, field.value, field.width};
+    }
+    // The product fits in 64 bits. Apply a negative adjustment before
+    // adding the origin so an intermediate sum cannot wrap.
+    std::uint64_t length = static_cast<std::uint64_t>(field.value) * unit;
+    if (bias < 0)
+    {
+        const std::uint64_t amount = 0uLL - static_cast<std::uint64_t>(bias);
         if (amount > length)
         {
-            return {RecordStatus::InvalidLength, 0, value};
+            return {RecordStatus::InvalidLength, 0, field.value, field.width};
         }
         length -= amount;
     }
-    else
+    const std::uint64_t extra =
+        (origin == LengthOrigin::FieldEnd ? required : 0) + static_cast<std::uint64_t>(std::max<std::int64_t>(0, bias));
+    if (extra > std::numeric_limits<std::uint64_t>::max() - length)
     {
-        const std::uint64_t extra = static_cast<std::uint64_t>(rule.bias);
-        if (extra > std::numeric_limits<std::uint64_t>::max() - length)
-        {
-            return {RecordStatus::Overflow, 0, value};
-        }
-        length += extra;
+        return {RecordStatus::Overflow, 0, field.value, field.width};
     }
-    if (length < required)
-    {
-        return {RecordStatus::InvalidLength, length, value};
-    }
-    if (length > limit)
-    {
-        return {RecordStatus::LimitExceeded, length, value};
-    }
-    return {length > remaining ? RecordStatus::Truncated : RecordStatus::Complete, length, value};
+    length += extra;
+    return {length < required ? RecordStatus::InvalidLength : RecordStatus::Complete, length, field.value, field.width};
 }
 } // namespace protolens::analysis::message::boundary

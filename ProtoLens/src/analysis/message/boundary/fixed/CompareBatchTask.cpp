@@ -7,6 +7,7 @@
 module protolens.analysis.message.boundary.fixed.compare;
 
 import std;
+import protolens.analysis.message.boundary.rule;
 import protolens.core.task;
 import protolens.analysis.message.boundary.fixed.period;
 import protolens.analysis.message.boundary.read_block;
@@ -14,10 +15,8 @@ import protolens.analysis.message.boundary.fixed.statistics;
 
 namespace protolens::analysis::message::boundary
 {
-namespace
-{
-void CompareRange(const BlockBuffer& input, ByteRange range, std::uint32_t distance, RegionStats& global,
-                  RegionStats* local)
+void CompareBatchTask::CompareRange(const BlockBuffer& input, ByteRange range, std::uint32_t distance,
+                                    RegionStats& global, RegionStats* local)
 {
     if (range.begin >= range.end)
     {
@@ -73,7 +72,8 @@ void CompareRange(const BlockBuffer& input, ByteRange range, std::uint32_t dista
     }
 }
 
-void CompareStripe(const BlockBuffer& input, ByteRange stripe, const DistanceSpec& spec, DistanceStats& stats)
+void CompareBatchTask::CompareStripe(const BlockBuffer& input, ByteRange stripe, const DistanceSpec& spec,
+                                     DistanceStats& stats)
 {
     const std::uint32_t d = spec.distance;
     stripe.begin = std::max<std::uint64_t>(stripe.begin, d);
@@ -97,7 +97,6 @@ void CompareStripe(const BlockBuffer& input, ByteRange stripe, const DistanceSpe
         CompareRange(input, {split, end}, d, stats.global, &stats.segments[i]);
     }
 }
-} // namespace
 
 CompareBatchTask::CompareBatchTask(const BlockBuffer& input, const DistanceBatch& batch, BatchStats& output)
     : input_(input), batch_(batch), output_(output)

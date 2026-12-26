@@ -7,12 +7,15 @@
 module protolens.analysis.message.boundary.length.discovery;
 
 import std;
+import protolens.analysis.message.boundary.rule;
+import protolens.analysis.message.boundary.pattern;
 import protolens.core.task;
 import protolens.analysis.engine;
 import protolens.analysis.message.boundary.input;
 import protolens.analysis.message.boundary.report;
 import protolens.analysis.message.boundary.hypothesis;
 import protolens.analysis.message.boundary.length.decoder;
+import protolens.analysis.message.boundary.candidate;
 
 namespace protolens::analysis::message::boundary
 {
@@ -22,26 +25,69 @@ constexpr std::size_t ShortLimit = 256;
 constexpr std::size_t SampleLimit = 64;
 constexpr std::size_t ShortRecords = 16;
 
+struct HeaderCache;
 struct Trial
 {
+    static bool Better(const Trial& a, const Trial& b)
+    {
+        if (a.score != b.score)
+        {
+            return a.score > b.score;
+        }
+        if (a.covered != b.covered)
+        {
+            return a.covered > b.covered;
+        }
+        return std::tie(a.candidate.start, a.candidate.rule) < std::tie(b.candidate.start, b.candidate.rule);
+    }
+
+    static bool Probe(const DiscoverySample& sample, Trial& trial, std::uint32_t budget, HeaderCache* cache = nullptr);
+    // Avoid filling every slot with small variations on the same partition.
+    // Take a few explanations per group first and then fill unused capacity.
+    static void Select(std::vector<Trial>& trials, std::size_t limit, bool& truncated)
+    {
+        std::ranges::sort(trials, Better);
+        std::set<std::pair<std::uint64_t, LengthFieldRule>> seen;
+        std::map<std::pair<std::uint64_t, decltype(Trial::boundaries)>, std::size_t> groups;
+        std::vector<Trial> selected;
+        std::vector<Trial> deferred;
+        for (const Trial& trial : trials)
+        {
+            if (!seen.emplace(trial.candidate.start, trial.candidate.rule).second)
+            {
+                continue;
+            }
+            if (selected.size() == limit)
+            {
+                truncated = true;
+                break;
+            }
+            if (++groups[{trial.candidate.start, trial.boundaries}] <= 4)
+            {
+                selected.push_back(trial);
+            }
+            else
+            {
+                deferred.push_back(trial);
+            }
+        }
+        for (const Trial& trial : deferred)
+        {
+            if (selected.size() == limit)
+            {
+                truncated = true;
+                break;
+            }
+            selected.push_back(trial);
+        }
+        trials = std::move(selected);
+    }
+
     LengthCandidate candidate;
     std::array<std::uint64_t, ShortRecords> boundaries{};
     std::int64_t score = 0;
     std::uint64_t covered = 0;
 };
-
-bool Better(const Trial& a, const Trial& b)
-{
-    if (a.score != b.score)
-    {
-        return a.score > b.score;
-    }
-    if (a.covered != b.covered)
-    {
-        return a.covered > b.covered;
-    }
-    return std::tie(a.candidate.start, a.candidate.rule) < std::tie(b.candidate.start, b.candidate.rule);
-}
 
 // Each independent search shard retains only a bounded heap.
 struct Shortlist
@@ -56,22 +102,16 @@ struct Shortlist
         if (heap.size() == ShortLimit)
         {
             truncated = true;
-            if (!Better(trial, heap.front()))
+            if (!Trial::Better(trial, heap.front()))
             {
                 return;
             }
-            std::ranges::pop_heap(heap, Better);
+            std::ranges::pop_heap(heap, Trial::Better);
             heap.pop_back();
         }
         heap.push_back(std::move(trial));
-        std::ranges::push_heap(heap, Better);
+        std::ranges::push_heap(heap, Trial::Better);
     }
-};
-
-struct Sample
-{
-    std::span<const std::byte> bytes;
-    std::uint64_t size;
 };
 
 // If even the first three fields span more than the resident prefix,
@@ -94,7 +134,7 @@ struct HeaderCache
                 truncated = true;
                 return {};
             }
-            std::vector<std::byte> data(std::min(Page + MaxOffset + 3, input.Size() - base));
+            std::vector<std::byte> data(std::min(Page + FieldLookahead, input.Size() - base));
             const Result<void> result = input.ReadAt(base, data);
             if (!result)
             {
@@ -109,7 +149,7 @@ struct HeaderCache
 
 // Score a continuous chain. A sampling cutoff is never treated as EOF.
 // Compare non-field bytes separately so the field cannot confirm itself.
-bool Probe(const Sample& sample, Trial& trial, std::uint32_t budget, HeaderCache* cache = nullptr)
+bool Trial::Probe(const DiscoverySample& sample, Trial& trial, std::uint32_t budget, HeaderCache* cache)
 {
     LengthCandidate& candidate = trial.candidate;
     const LengthFieldRule& rule = candidate.rule;
@@ -123,8 +163,9 @@ bool Probe(const Sample& sample, Trial& trial, std::uint32_t budget, HeaderCache
     while (position < sample.size && count < budget)
     {
         std::span<const std::byte> bytes;
-        if (position < sample.bytes.size() && (position + rule.offset + Width(rule.encoding) <= sample.bytes.size() ||
-                                               sample.size == sample.bytes.size()))
+        if (position < sample.bytes.size() &&
+            (position + rule.field.offset + FixedIntegerField::Width(rule.field.encoding) <= sample.bytes.size() ||
+             sample.size == sample.bytes.size()))
         {
             bytes = sample.bytes.subspan(position);
         }
@@ -135,13 +176,13 @@ bool Probe(const Sample& sample, Trial& trial, std::uint32_t budget, HeaderCache
             {
                 return false;
             }
-            candidate.trainedThrough = position + std::min<std::uint64_t>(bytes.size(), MaxOffset + 4);
+            candidate.trainedThrough = position + std::min<std::uint64_t>(bytes.size(), FieldLookahead + 1);
         }
         else
         {
             break;
         }
-        const DecodedRecord record = DecodeRecord(bytes, sample.size - position, rule);
+        const RecordMeasure record = rule.Measure(bytes, sample.size - position);
         if (record.status != RecordStatus::Complete)
         {
             if (record.status != RecordStatus::Truncated && record.status != RecordStatus::NeedMoreData)
@@ -156,7 +197,7 @@ bool Probe(const Sample& sample, Trial& trial, std::uint32_t budget, HeaderCache
         if (!count)
         {
             firstLength = record.length;
-            stable = available & ~(((1u << Width(rule.encoding)) - 1u) << rule.offset);
+            stable = available & ~(((1u << FixedIntegerField::Width(rule.field.encoding)) - 1u) << rule.field.offset);
         }
         else
         {
@@ -179,7 +220,8 @@ bool Probe(const Sample& sample, Trial& trial, std::uint32_t budget, HeaderCache
         ++count;
     }
     if ((count < 3 && !(count == 2 && position >= sample.bytes.size() && position < sample.size)) ||
-        (!varied && candidate.votes == 0 && rule.bias != 0 && rule.bias != rule.offset + Width(rule.encoding)))
+        (!varied && candidate.votes == 0 && rule.formula.bias != 0 &&
+         rule.formula.bias != rule.field.offset + FixedIntegerField::Width(rule.field.encoding)))
     {
         return false;
     }
@@ -197,22 +239,26 @@ bool Probe(const Sample& sample, Trial& trial, std::uint32_t budget, HeaderCache
     score += std::min(candidate.votes, 12u) * 4;
     score += varied ? 45 : 0;
     score += candidate.start == 0 ? 28 : 0;
-    score += rule.bias == 0 || rule.bias == rule.offset + Width(rule.encoding) ? 14 : 0;
-    score += rule.unit == 1 ? 8 : 0;
-    score += Width(rule.encoding) * 3;
-    score += rule.offset == 0 ? 12 : 0;
+    score +=
+        rule.formula.bias == 0 || rule.formula.bias == rule.field.offset + FixedIntegerField::Width(rule.field.encoding)
+            ? 14
+            : 0;
+    score += rule.formula.unit == 1 ? 8 : 0;
+    score += FixedIntegerField::Width(rule.field.encoding) * 3;
+    score += rule.field.offset == 0 ? 12 : 0;
     // Keep the ordinary headerless interpretation in contention even
     // when another rule happens to land exactly on a clipped file end.
-    if (candidate.start == 0 && rule.offset == 0 && (rule.bias == 0 || rule.bias == Width(rule.encoding)) && varied)
+    if (candidate.start == 0 && rule.field.offset == 0 &&
+        (rule.formula.bias == 0 || rule.formula.bias == FixedIntegerField::Width(rule.field.encoding)) && varied)
     {
         score += 65;
     }
-    if (std::abs(rule.bias) > 65536)
+    if (std::abs(rule.formula.bias) > 65536)
     {
         score -= 45;
     }
-    score -= std::min<std::int64_t>(std::abs(rule.bias), 16);
-    score -= std::min<std::uint32_t>(rule.offset, 16);
+    score -= std::min<std::int64_t>(std::abs(rule.formula.bias), 16);
+    score -= std::min<std::uint32_t>(rule.field.offset, 16);
     if (stable)
     {
         const unsigned col = std::countr_zero(stable);
@@ -231,7 +277,7 @@ bool Probe(const Sample& sample, Trial& trial, std::uint32_t budget, HeaderCache
 class SearchTask final : public Task
 {
 public:
-    SearchTask(Sample sample, ByteRange starts, Shortlist& output, const InputFile& input)
+    SearchTask(DiscoverySample sample, ByteRange starts, Shortlist& output, const InputFile& input)
         : sample_(sample), starts_(starts), input_(input), output_(output)
     {
     }
@@ -250,19 +296,19 @@ private:
                 }
                 for (const IntegerEncoding encoding : Encodings)
                 {
-                    const std::uint32_t required = offset + Width(encoding);
+                    const std::uint32_t required = offset + FixedIntegerField::Width(encoding);
                     if (required > (sample_.size - start) / 3 || required > sample_.bytes.size() - start)
                     {
                         continue;
                     }
                     for (const std::uint32_t unit : LengthUnits)
                     {
-                        Trial trial{{start, {offset, encoding, unit, 0}, 0, {}}};
+                        Trial trial{{start, {{offset, encoding}, {unit, 0}}, 0, {}}};
                         for (std::int64_t bias = 0; bias <= MaxBias; ++bias)
                         {
-                            trial.candidate.rule.bias = bias;
+                            trial.candidate.rule.formula.bias = bias;
                             ++output_.tested;
-                            if (Probe(sample_, trial, ShortRecords, &cache))
+                            if (Trial::Probe(sample_, trial, ShortRecords, &cache))
                             {
                                 output_.Offer(trial);
                             }
@@ -280,103 +326,39 @@ private:
         return {};
     }
 
-    Sample sample_;
+    DiscoverySample sample_;
     ByteRange starts_;
     const InputFile& input_;
     Shortlist& output_;
 };
 
-struct Marker
-{
-    std::array<std::uint32_t, 32> positions{};
-    std::uint32_t count = 0;
-};
-
-// Keep a fixed number of occurrences per exact one- or two-byte key.
-// Nominate only repeated affine relations over distinct observed gaps.
+// Reuse the same short keys as the independent marker and separator
+// searches, without consulting the validation suffix.
 class MarkerTask final : public Task
 {
 public:
-    MarkerTask(Sample sample, Shortlist& output, LengthDiscovery& discovery)
-        : sample_(sample), output_(output), discovery_(discovery)
+    MarkerTask(DiscoverySample sample, Shortlist& output, const PatternIndex& patterns)
+        : sample_(sample), output_(output), patterns_(patterns)
     {
     }
 
 private:
     Result<void> Execute(std::stop_token stop) const override
     {
-        std::vector<Marker> table(65536 + 256);
-        const std::span<const std::byte> bytes = sample_.bytes;
-        for (std::uint32_t i = 0; i < bytes.size(); ++i)
-        {
-            if ((i & 65535) == 0 && stop.stop_requested())
-            {
-                return std::unexpected(Error::From(TaskCancelled{}));
-            }
-            const auto add = [&](std::uint32_t key)
-            {
-                Marker& m = table[key];
-                if (m.count < m.positions.size())
-                {
-                    m.positions[m.count] = i;
-                }
-                ++m.count;
-            };
-            const std::uint32_t byte = std::to_integer<unsigned>(bytes[i]);
-            add(65536 + byte);
-            if (i + 1 < bytes.size())
-            {
-                add(byte * 256 + std::to_integer<unsigned>(bytes[i + 1]));
-            }
-        }
-        bool markerLimit = false;
-        std::vector<std::uint32_t> keys;
-        for (std::uint32_t i = 0; i < table.size(); ++i)
-        {
-            if (table[i].count >= 3)
-            {
-                keys.push_back(i);
-                markerLimit |= table[i].count > table[i].positions.size();
-            }
-        }
-        discovery_.markerCount = keys.size();
-        // Prefer frequent multi-byte anchors but reserve seats for a
-        // one-byte header next to a changing length or message type.
-        std::ranges::sort(keys,
-                          [&](std::uint32_t a, std::uint32_t b)
-                          {
-                              return table[a].count != table[b].count
-                                         ? table[a].count > table[b].count
-                                         : table[a].positions[0] < table[b].positions[0] ||
-                                               (table[a].positions[0] == table[b].positions[0] && a < b);
-                          });
-        std::array<unsigned, 2> used{};
-        for (const std::uint32_t key : keys)
+        for (const PatternStatistics& item : patterns_.Patterns())
         {
             if (stop.stop_requested())
             {
                 return std::unexpected(Error::From(TaskCancelled{}));
             }
-            if (++used[key >= 65536] > 32)
+            if (item.pattern.Size() > 2)
             {
-                markerLimit = true;
                 continue;
             }
-            const Marker& marker = table[key];
-            const std::size_t width = key >= 65536 ? 1 : 2;
-            const std::size_t kept = std::min<std::size_t>(8, marker.count);
-            discovery_.markers.push_back({Hex(bytes.subspan(marker.positions[0], width)),
-                                          marker.count,
-                                          {marker.positions.begin(), marker.positions.begin() + kept}});
-            const std::size_t n = std::min<std::size_t>(marker.count, marker.positions.size());
-            for (std::uint32_t shift = 0; shift <= 7 && shift <= marker.positions[0]; ++shift)
+            for (std::uint32_t shift = 0; shift <= 7 && shift <= item.positions.front(); ++shift)
             {
-                Nominate(std::span(marker.positions).first(n), shift);
+                Nominate(item.positions, shift);
             }
-        }
-        if (markerLimit)
-        {
-            discovery_.limits.emplace_back("MARKER_SAMPLE");
         }
         return {};
     }
@@ -387,7 +369,7 @@ private:
         {
             for (const IntegerEncoding encoding : Encodings)
             {
-                const std::uint32_t required = offset + Width(encoding);
+                const std::uint32_t required = offset + FixedIntegerField::Width(encoding);
                 std::array<std::uint32_t, 32> values{};
                 bool varied = false;
                 for (std::size_t i = 0; i + 1 < positions.size(); ++i)
@@ -397,9 +379,9 @@ private:
                         continue;
                     }
                     const std::uint32_t index = positions[i] - shift;
-                    values[i] =
-                        DecodeRecord(sample_.bytes.subspan(index), sample_.size - index, {offset, encoding, 1, 0})
-                            .value;
+                    values[i] = FixedIntegerField{offset, encoding}
+                                    .Decode(sample_.bytes.subspan(index), sample_.size - index)
+                                    .value;
                     varied |= values[i] != values[0];
                 }
                 if (!varied)
@@ -430,8 +412,8 @@ private:
                         if (changed)
                         {
                             ++output_.tested;
-                            Trial trial{{positions[i] - shift, {offset, encoding, unit, bias}, votes, {}}};
-                            if (Probe(sample_, trial, ShortRecords))
+                            Trial trial{{positions[i] - shift, {{offset, encoding}, {unit, bias}}, votes, {}}};
+                            if (Trial::Probe(sample_, trial, ShortRecords))
                             {
                                 output_.Offer(std::move(trial));
                             }
@@ -442,55 +424,16 @@ private:
         }
     }
 
-    Sample sample_;
+    DiscoverySample sample_;
     Shortlist& output_;
-    LengthDiscovery& discovery_;
+    const PatternIndex& patterns_;
 };
 
-// Avoid filling every slot with small variations on the same partition.
-// Take a few explanations per group first and then fill unused capacity.
-void Select(std::vector<Trial>& trials, std::size_t limit, bool& truncated)
-{
-    std::ranges::sort(trials, Better);
-    std::set<std::pair<std::uint64_t, LengthFieldRule>> seen;
-    std::map<std::pair<std::uint64_t, decltype(Trial::boundaries)>, std::size_t> groups;
-    std::vector<Trial> selected;
-    std::vector<Trial> deferred;
-    for (const Trial& trial : trials)
-    {
-        if (!seen.emplace(trial.candidate.start, trial.candidate.rule).second)
-        {
-            continue;
-        }
-        if (selected.size() == limit)
-        {
-            truncated = true;
-            break;
-        }
-        if (++groups[{trial.candidate.start, trial.boundaries}] <= 4)
-        {
-            selected.push_back(trial);
-        }
-        else
-        {
-            deferred.push_back(trial);
-        }
-    }
-    for (const Trial& trial : deferred)
-    {
-        if (selected.size() == limit)
-        {
-            truncated = true;
-            break;
-        }
-        selected.push_back(trial);
-    }
-    trials = std::move(selected);
-}
 } // namespace
 
-Result<std::vector<LengthCandidate>> DiscoverLengths(const AnalysisEngine& engine, const InputFile& input,
-                                                     LengthDiscovery& discovery)
+Result<std::vector<LengthCandidate>> LengthFieldDetector::Discover(const AnalysisEngine& engine, const InputFile& input,
+                                                                   DiscoverySample sample, const PatternIndex& patterns,
+                                                                   SearchSummary& discovery) const
 {
     std::vector<LengthCandidate> result;
     if (input.Size() < 4)
@@ -498,20 +441,7 @@ Result<std::vector<LengthCandidate>> DiscoverLengths(const AnalysisEngine& engin
         return result;
     }
     discovery.status = BoundaryStatus::NoCandidate;
-    discovery.sampleBytes =
-        std::min<std::uint64_t>(1024 * 1024, input.Size() < 512 ? input.Size() : input.Size() - input.Size() / 4);
-    std::vector<std::byte> bytes(discovery.sampleBytes);
-    const Result<void> read = input.ReadAt(0, bytes);
-    if (!read)
-    {
-        return std::unexpected(read.error());
-    }
-    if (input.Size() == bytes.size() && std::ranges::all_of(bytes, [&](std::byte b) { return b == bytes.front(); }))
-    {
-        discovery.status = BoundaryStatus::NoSignal;
-        return result;
-    }
-    const Sample sample{bytes, input.Size()};
+    const std::span<const std::byte> bytes = sample.bytes;
     std::array<Shortlist, 9> shards{};
     TaskPlan plan;
     const std::uint64_t starts = std::min<std::uint64_t>(bytes.size(), StartCount);
@@ -519,7 +449,7 @@ Result<std::vector<LengthCandidate>> DiscoverLengths(const AnalysisEngine& engin
     {
         plan.EmplaceTask<SearchTask>({}, sample, ByteRange{i, std::min(starts, i + 8)}, shards[i / 8], input);
     }
-    plan.EmplaceTask<MarkerTask>({}, sample, shards.back(), discovery);
+    plan.EmplaceTask<MarkerTask>({}, sample, shards.back(), patterns);
     const Result<void> searched = engine.Submit(std::move(plan)).Get();
     if (!searched)
     {
@@ -541,27 +471,28 @@ Result<std::vector<LengthCandidate>> DiscoverLengths(const AnalysisEngine& engin
     {
         discovery.limits.emplace_back("SPARSE_HEADERS");
     }
-    Select(trials, ShortLimit, shortLimit);
+    Trial::Select(trials, ShortLimit, shortLimit);
     if (shortLimit)
     {
         discovery.limits.emplace_back("SHORTLIST");
     }
     discovery.shortlisted = trials.size();
-    std::erase_if(trials, [&](Trial& trial) { return !trial.candidate.trainedThrough && !Probe(sample, trial, 256); });
+    std::erase_if(trials,
+                  [&](Trial& trial) { return !trial.candidate.trainedThrough && !Trial::Probe(sample, trial, 256); });
     bool limited = false;
-    Select(trials, SampleLimit, limited);
+    Trial::Select(trials, SampleLimit, limited);
     if (limited)
     {
         discovery.limits.emplace_back("SAMPLE");
     }
     discovery.sampled = trials.size();
     limited = false;
-    Select(trials, VerificationLimit, limited);
+    Trial::Select(trials, VerificationLimit, limited);
     if (limited)
     {
         discovery.limits.emplace_back("VERIFICATION");
     }
-    discovery.truncated = !discovery.limits.empty();
+
     for (const Trial& trial : trials)
     {
         result.push_back(trial.candidate);

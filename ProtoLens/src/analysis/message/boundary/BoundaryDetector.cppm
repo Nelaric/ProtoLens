@@ -32,7 +32,7 @@ public:
     }
 
     /**
-     * @brief Evaluate constant strides and encoded record lengths.
+     * @brief Infer wire boundaries and nested structures in a binary file.
      * @param request Input path and maximum period in bytes.
      * @pre Call outside the engine's worker threads.
      * @validation Check the search bound and delegate reads to InputFile.

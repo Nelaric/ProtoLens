@@ -2,7 +2,7 @@
 [package]
 namespace = "protolens"
 name = "process"
-version = "0.1.2"
+version = "0.2.0"
 
 [dependencies]
 compat.reproc = "14.2.8"

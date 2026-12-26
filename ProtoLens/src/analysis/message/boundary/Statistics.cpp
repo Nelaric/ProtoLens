@@ -7,16 +7,14 @@
 module protolens.analysis.message.boundary.statistics;
 
 import std;
+import protolens.analysis.message.boundary.rule;
 
 namespace protolens::analysis::message::boundary
 {
-namespace
-{
-void Add(std::span<std::uint64_t> into, std::span<const std::uint64_t> from)
+void FrequencyStats::Add(std::span<std::uint64_t> into, std::span<const std::uint64_t> from)
 {
     std::transform(into.begin(), into.end(), from.begin(), into.begin(), std::plus<>{});
 }
-} // namespace
 
 void FrequencyStats::Merge(const FrequencyStats& other)
 {

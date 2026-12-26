@@ -47,28 +47,34 @@ private:
 /// Last writers per slot, in the order the readers were registered.
 using SlotTails = std::vector<std::vector<TaskHandle>>;
 
-/**
- * @brief Join a column of slot outputs, carrying odd leaves forward.
- * @tparam TAccessor Maps a slot number to its mutable accumulator.
- * @param[in,out] plan Plan owning the last writers.
- * @param[in,out] tails Updated at the left root of each pair.
- * @param column Consumer index in each slot.
- * @param stats Accessor used only during construction.
- * @pre Every slot has contributed to this plan.
- * @return Last writer of the combined accumulator in slot zero.
- */
-template <class TAccessor> TaskHandle ReduceSlots(TaskPlan& plan, SlotTails& tails, std::size_t column, TAccessor stats)
+/// Balanced reduction over the last writers of a scan window.
+class SlotReduction final
 {
-    using Stats = std::remove_reference_t<decltype(stats(0))>;
-    for (std::size_t stride = 1; stride < tails.size(); stride *= 2)
+public:
+    /**
+     * @brief Join a column of slot outputs, carrying odd leaves forward.
+     * @tparam TAccessor Maps a slot number to its mutable accumulator.
+     * @param[in,out] plan Plan owning the last writers.
+     * @param[in,out] tails Updated at the left root of each pair.
+     * @param column Consumer index in each slot.
+     * @param stats Accessor used only during construction.
+     * @pre Every slot has contributed to this plan.
+     * @return Last writer of the combined accumulator in slot zero.
+     */
+    template <class TAccessor>
+    static TaskHandle Reduce(TaskPlan& plan, SlotTails& tails, std::size_t column, TAccessor stats)
     {
-        for (std::size_t left = 0; left + stride < tails.size(); left += stride * 2)
+        using Stats = std::remove_reference_t<decltype(stats(0))>;
+        for (std::size_t stride = 1; stride < tails.size(); stride *= 2)
         {
-            const std::size_t right = left + stride;
-            const std::array parents{tails[left][column], tails[right][column]};
-            tails[left][column] = plan.EmplaceTask<MergeStatsTask<Stats>>(parents, stats(left), stats(right));
+            for (std::size_t left = 0; left + stride < tails.size(); left += stride * 2)
+            {
+                const std::size_t right = left + stride;
+                const std::array parents{tails[left][column], tails[right][column]};
+                tails[left][column] = plan.EmplaceTask<MergeStatsTask<Stats>>(parents, stats(left), stats(right));
+            }
         }
+        return tails.front()[column];
     }
-    return tails.front()[column];
-}
+};
 } // namespace protolens::analysis::message::boundary

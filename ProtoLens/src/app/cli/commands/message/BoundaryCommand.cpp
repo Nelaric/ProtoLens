@@ -39,6 +39,8 @@ Examples
   ProtoLens message boundary stream.bin -o report.json
 
 Automatic output uses text on stdout and JSON in a file.
+Tests fixed strides, integer and ULEB128 lengths, delimiters,
+markers and payload escaping. Nested messages use raw file offsets.
 Reported boundaries and framing rules are hypotheses.
 All offsets are zero-based byte positions.
 )";
@@ -61,6 +63,7 @@ Result<void> BoundaryCommand::Execute(const BoundaryOptions& options, const Comm
     }
     const bool file = !options.output.empty() && options.output != "-";
     const bool json = options.format == ReportFormat::Json || (file && options.format == ReportFormat::Automatic);
-    return WriteBoundaryReport(*report, context.Output(), file ? options.output : std::filesystem::path{}, json);
+    return BoundaryReportWriter::Write(*report, context.Output(), file ? options.output : std::filesystem::path{},
+                                       json);
 }
 } // namespace protolens::cli

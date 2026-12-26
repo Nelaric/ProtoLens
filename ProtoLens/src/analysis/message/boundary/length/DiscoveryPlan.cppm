@@ -7,10 +7,13 @@
 export module protolens.analysis.message.boundary.length.discovery;
 
 import std;
+import protolens.analysis.message.boundary.hypothesis;
+import protolens.analysis.message.boundary.length.decoder;
+import protolens.analysis.message.boundary.pattern;
 import protolens.analysis.engine;
 import protolens.analysis.message.boundary.input;
 import protolens.analysis.message.boundary.report;
-export import protolens.analysis.message.boundary.length.decoder;
+export import protolens.analysis.message.boundary.candidate;
 
 export namespace protolens::analysis::message::boundary
 {
@@ -19,7 +22,7 @@ inline constexpr std::uint32_t StartCount = 64;
 /// Inclusive upper bound on a direct (non-marker) adjustment.
 inline constexpr std::int64_t MaxBias = 64;
 /// The verification plan and its boundary buffers use this cap.
-inline constexpr std::size_t VerificationLimit = 32;
+inline constexpr std::size_t VerificationLimit = AnalysisBudget::Fields;
 
 /// A size rule nominated at a specific absolute offset.
 struct LengthCandidate
@@ -33,13 +36,21 @@ struct LengthCandidate
     std::uint64_t trainedThrough = 0;
 };
 
-/**
- * @brief Discover proposals without consulting held-out data.
- * @param engine Borrowed task executor.
- * @param input Stable, opened stream.
- * @param[in,out] discovery Initially empty search counters.
- * @return Frozen finalists or an input or task failure.
- */
-[[nodiscard]] Result<std::vector<LengthCandidate>> DiscoverLengths(const AnalysisEngine& engine, const InputFile& input,
-                                                                   LengthDiscovery& discovery);
+/// Retain the specialized fixed-integer search and sparse header probes.
+class LengthFieldDetector final
+{
+public:
+    /**
+     * @brief Discover proposals without consulting held-out data.
+     * @param engine Borrowed task executor.
+     * @param input Stable, opened stream.
+     * @param sample Resident prefix borrowed until the tasks join.
+     * @param patterns Repeated positions learned in the prefix.
+     * @param[in,out] discovery Initially empty search counters.
+     * @return Frozen finalists or an input or task failure.
+     */
+    [[nodiscard]] Result<std::vector<LengthCandidate>> Discover(const AnalysisEngine& engine, const InputFile& input,
+                                                                DiscoverySample sample, const PatternIndex& patterns,
+                                                                SearchSummary& discovery) const;
+};
 } // namespace protolens::analysis::message::boundary
