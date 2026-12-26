@@ -108,7 +108,7 @@ struct IntegerRange
 };
 
 /**
- * @brief Accumulated options across both sides of the command path.
+ * @brief Global options shared across the complete invocation.
  * @invariant Accepted requests never combine quiet with verbosity or help
  * with version. Discard the working copy after a rejected flag.
  */
@@ -124,12 +124,11 @@ public:
     /**
      * @brief Apply a global switch to the current invocation.
      * @param alias Canonical short spelling from Definitions.
-     * @param root Whether this option precedes the command path.
-     * @validation Checks scope, recognized spelling and flag conflicts.
+     * @validation Checks recognized spellings and flag conflicts.
      * @return False rejects the request. True accepts the updated flags.
      * @failure Conflicting flags may have been set. Discard this copy.
      */
-    [[nodiscard]] bool Apply(char alias, bool root);
+    [[nodiscard]] bool Apply(char alias);
 
     /**
      * @brief Bind the process-wide worker count for this invocation.
@@ -148,7 +147,7 @@ public:
 
     /**
      * @brief Read the accumulated diagnostic level.
-     * @return The number of verbose occurrences across both binding phases.
+     * @return The number of verbose occurrences on either side of the path.
      */
     [[nodiscard]] unsigned Verbosity() const;
 
@@ -171,7 +170,7 @@ public:
     [[nodiscard]] bool Version() const;
 
 private:
-    /// One occurrence shared by both spellings and binding phases.
+    /// Both spellings share a single occurrence in the global prefix.
     std::optional<int> threadCount_;
     /// Verbosity count for this request only.
     unsigned verbosity_ = 0;

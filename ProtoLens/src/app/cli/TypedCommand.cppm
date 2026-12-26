@@ -79,21 +79,18 @@ private:
      */
     [[nodiscard]] TerminalResult HandleMatched(Tokens suffix, const CommandContext& context) const final
     {
-        // No user arguments remain for an exact "help path" request.
-        if (context.Options().Help() && suffix.empty())
+        GlobalOptions flags = context.Options();
+        if (flags.Help() && suffix.empty())
         {
             return help_.Show(context);
         }
 
         // Every attempt begins with the validated defaults.
         TOptions values = schema_.Defaults();
-        // Suffix flags extend only this request's accepted prefix.
-        GlobalOptions flags = context.Options();
         if (!ArgumentBinder(suffix).Bind(schema_, values, flags))
         {
             return Discarded{};
         }
-        // Publish the combined flags only after binding succeeds.
         const CommandContext bound = context.WithOptions(flags);
         if (flags.Help())
         {

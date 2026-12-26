@@ -18,8 +18,8 @@ enum class ErrorDomain : std::uint16_t
     Cli = 1,
     /// Task execution and cooperative cancellation.
     Task = 2,
-    /// Application-stream inspection.
-    Inspect = 3
+    /// Message boundary detection.
+    MessageBoundary = 3
 };
 
 /// Identity of one error and its unique context layout.

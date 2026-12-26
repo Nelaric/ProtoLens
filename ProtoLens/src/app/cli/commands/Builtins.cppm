@@ -25,14 +25,14 @@ public:
     static constexpr std::string_view RootText = R"(ProtoLens
 
 Usage
-  ProtoLens [options] <command> [arguments]
-  ProtoLens help [command ...]
+  ProtoLens [global options] <command> [subcommand ...] [options and operands ...] [-- literal operands ...]
+  ProtoLens [global options] help [command ...]
   ProtoLens version
 
 Commands
-  help     Show program or command help
-  version  Show the program version
-  inspect  Find candidate record lengths and alignments in a binary file
+  help       Show program or command help
+  version    Show the program version
+  message    Analyze binary protocol messages
 
 Global options
   -h, --help  Show help without running the command

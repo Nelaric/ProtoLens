@@ -38,7 +38,7 @@ std::optional<std::span<const Token>> ArgumentBinder::ReadGlobals(GlobalOptions&
             {
                 const char alias = letters.front();
                 letters.remove_prefix(1);
-                if (!BindGlobal(alias, token, letters, true, globals))
+                if (!BindGlobal(alias, token, letters, globals))
                 {
                     return std::nullopt;
                 }
@@ -48,7 +48,7 @@ std::optional<std::span<const Token>> ArgumentBinder::ReadGlobals(GlobalOptions&
         {
             const std::span<const Option> flags = GlobalOptions::Definitions();
             const std::span<const Option>::iterator flag = std::ranges::find(flags, token.name, &Option::Name);
-            if (flag == flags.end() || !BindGlobal(flag->Alias(), token, letters, true, globals))
+            if (flag == flags.end() || !BindGlobal(flag->Alias(), token, letters, globals))
             {
                 return std::nullopt;
             }
@@ -57,12 +57,11 @@ std::optional<std::span<const Token>> ArgumentBinder::ReadGlobals(GlobalOptions&
     return remaining_;
 }
 
-bool ArgumentBinder::BindGlobal(char alias, const Token& token, std::string_view& letters, bool root,
-                                GlobalOptions& globals)
+bool ArgumentBinder::BindGlobal(char alias, const Token& token, std::string_view& letters, GlobalOptions& globals)
 {
     if (alias != 'j')
     {
-        return !token.inlineValue && globals.Apply(alias, root);
+        return !token.inlineValue && globals.Apply(alias);
     }
     // The rest of a short group belongs to -j, even if it resembles flags.
     const std::optional<std::string_view> attached = letters.empty() ? token.inlineValue : std::optional{letters};

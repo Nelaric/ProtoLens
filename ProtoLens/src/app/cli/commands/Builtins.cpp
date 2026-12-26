@@ -11,8 +11,8 @@ import std;
 import protolens.core.result;
 import protolens.cli.command;
 import protolens.cli.argument_parser;
-import protolens.cli.binding;
 import protolens.cli.parameters;
+import protolens.cli.binding;
 
 namespace protolens::cli
 {
@@ -52,8 +52,8 @@ std::optional<Tokens> HelpCommand::Match(Tokens request, const CommandContext&) 
     {
         return std::nullopt;
     }
-    // Leave named paths to registered nodes. Root help binds its own suffix.
-    if (request.size() == 1 || request[1].kind == TokenKind::LongOption || request[1].kind == TokenKind::ShortOptions ||
+    // Named help targets must match a complete command path in the chain.
+    if (request.size() == 1 || request[1].kind == TokenKind::ShortOptions || request[1].kind == TokenKind::LongOption ||
         (request.size() == 2 && request[1].raw == "help"))
     {
         return request;
@@ -63,20 +63,16 @@ std::optional<Tokens> HelpCommand::Match(Tokens request, const CommandContext&) 
 
 TerminalResult HelpCommand::HandleMatched(Tokens suffix, const CommandContext& context) const
 {
-    GlobalOptions options = context.Options();
+    const GlobalOptions& options = context.Options();
     if (suffix.empty() && !options.Help() && (options.Verbosity() || options.Quiet() || options.ThreadCount()))
     {
         return Discarded{};
     }
     if (suffix.size() > 1 && suffix[1].raw != "help")
     {
-        // Include the prefix in duplicate checks for "help --threads N".
-        if (!options.Apply('h', false))
-        {
-            return Discarded{};
-        }
-        const std::optional<Tokens> remaining = ArgumentBinder(suffix.subspan(1)).ReadGlobals(options);
-        if (!remaining || !remaining->empty())
+        GlobalOptions flags = options;
+        const std::optional<Tokens> rest = ArgumentBinder(suffix.subspan(1)).ReadGlobals(flags);
+        if (!rest || !rest->empty() || flags.Version())
         {
             return Discarded{};
         }
