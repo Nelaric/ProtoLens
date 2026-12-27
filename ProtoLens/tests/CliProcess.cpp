@@ -30,6 +30,21 @@ public:
         }
 
         const protolens::tests::ProcessRunner runner(executable);
+        for (const std::chrono::milliseconds timeout :
+             {std::chrono::milliseconds(-1), std::chrono::milliseconds::zero(), std::chrono::milliseconds::max()})
+        {
+            try
+            {
+                runner.Run({}, timeout);
+                std::cerr << "Accepted an invalid process timeout.\n";
+                return 1;
+            }
+            catch (const std::invalid_argument&)
+            {
+                continue;
+            }
+        }
+
         // Compare aliases byte for byte, including the platform's line endings.
         const protolens::tests::ProcessResult root = runner.Run({});
         if (root.code != 0 || !root.err.empty() || !root.out.contains("Usage") ||

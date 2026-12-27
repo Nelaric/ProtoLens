@@ -37,17 +37,20 @@ public:
     explicit ProcessRunner(std::string_view executable);
 
     /**
-     * @brief Start the program without a shell and wait up to ten seconds.
+     * @brief Run the child without a shell and capture both streams.
      * @param[in] arguments Arguments following the executable name.
+     * @param[in] timeout Per-invocation time limit, defaulting to ten seconds.
      * @pre Each non-null pointer names a terminated string until return.
-     * @validation Run rejects null entries before building the C vector.
+     * @validation Run rejects null arguments and requires a positive timeout
+     * representable as an int in milliseconds before starting the child.
      * @return The child's exit status and both complete output streams.
-     * @throws std::invalid_argument If an argument pointer is null.
+     * @throws std::invalid_argument For a null argument or invalid timeout.
      * @throws std::runtime_error If launch, capture or waiting fails.
      * @failure No partial result is returned. The runner remains reusable.
      * @sideeffects Starts a child process and waits for it to finish.
      */
-    ProcessResult Run(std::span<const char* const> arguments) const;
+    ProcessResult Run(std::span<const char* const> arguments,
+                      std::chrono::milliseconds timeout = std::chrono::seconds(10)) const;
 
 private:
     /// Owned path providing a stable first argument for every invocation.

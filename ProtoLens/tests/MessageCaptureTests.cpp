@@ -186,9 +186,11 @@ private:
         Write(context_, R"({"begin":0,"end":3328,"session":"one"})");
         for (const char* command : {"type", "relation"})
         {
-            const auto result = runner.Run(std::array{"message", command, original.c_str(), "--format=json",
-                                                      "--max-period=2", "--context", sidecar.c_str(), "--validate",
-                                                      extra.c_str(), "--validate", broken.c_str(), "-j2"});
+            // Cross-file replay and multi-megabyte JSON output share CPU time with other tests on CI.
+            const std::array arguments{"message",        command,      original.c_str(), "--format=json",
+                                       "--max-period=2", "--context",  sidecar.c_str(),  "--validate",
+                                       extra.c_str(),    "--validate", broken.c_str(),   "-j2"};
+            const protolens::tests::ProcessResult result = runner.Run(arguments, std::chrono::seconds(60));
             Check(!result.code && result.err.empty());
             for (std::string_view key : {"\"conclusion\":", "\"field_roles\":", "\"candidate_decisions\":",
                                          "\"structural_validation\":", "\"transitions\":", "\"adjusted_p_value\":",

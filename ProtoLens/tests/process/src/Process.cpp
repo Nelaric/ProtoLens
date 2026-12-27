@@ -45,11 +45,15 @@ static int Capture(REPROC_STREAM, const std::uint8_t* bytes, std::size_t size, v
     }
 }
 
-ProcessResult ProcessRunner::Run(std::span<const char* const> arguments) const
+ProcessResult ProcessRunner::Run(std::span<const char* const> arguments, std::chrono::milliseconds timeout) const
 {
     if (std::ranges::contains(arguments, nullptr))
     {
         throw std::invalid_argument("A null argument would truncate the command line");
+    }
+    if (timeout.count() <= 0 || !std::in_range<int>(timeout.count()))
+    {
+        throw std::invalid_argument("Expected a positive process timeout that fits in an int in milliseconds");
     }
 
     std::vector<const char*> argv{executable_.c_str()};
@@ -57,7 +61,7 @@ ProcessResult ProcessRunner::Run(std::span<const char* const> arguments) const
     argv.push_back(nullptr);
 
     reproc_options options{};
-    options.deadline = 10'000;
+    options.deadline = static_cast<int>(timeout.count());
     // reproc inherits stderr by default, bypassing the error sink.
     options.redirect.err.type = REPROC_REDIRECT_PIPE;
     ProcessResult result{};
