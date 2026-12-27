@@ -1,0 +1,215 @@
+﻿// Copyright (c) 2026 Nelaric Contributors
+
+/**
+ * @file
+ * @brief Keep conditional field layouts and select bounded parent spans.
+ */
+module protolens.analysis.message.replay;
+
+import std;
+import protolens.analysis.message.record;
+import protolens.analysis.message.boundary.report;
+import protolens.analysis.message.boundary.hypothesis;
+import protolens.analysis.message.boundary.rule;
+import protolens.analysis.message.boundary.scope;
+import protolens.analysis.message.boundary.candidate;
+
+namespace protolens::analysis::message
+{
+using namespace boundary;
+
+Support ReplayPlan::Strength(std::uint64_t mask) const noexcept
+{
+    Support result = Support::Weak;
+    for (std::size_t i = 0; i < strengths.size(); ++i)
+        if (mask & (1ull << i))
+            result = std::min(result, strengths[i]);
+    return std::max(result, info.support);
+}
+
+namespace
+{
+// Rules sharing physical endpoints may not agree on which bytes were
+// stuffed. Share a logical view only when their symbol mappings agree.
+bool SameView(const FramingRule& a, const FramingRule& b)
+{
+    const EscapedLengthRule* left = std::get_if<EscapedLengthRule>(&a);
+    const EscapedLengthRule* right = std::get_if<EscapedLengthRule>(&b);
+    if (!left || !right)
+        return !left && !right;
+    return *left == *right;
+}
+
+// Keep the leading interpretation. Reserve the remaining slots for
+// fully aligned variable and fixed partitions when the leading cuts
+// merely differ by a small shift. IDs still index the original report.
+std::vector<std::size_t> SelectRoots(const BoundaryReport& report)
+{
+    std::vector<std::size_t> roots;
+    const auto offer = [&](std::size_t index)
+    {
+        if (roots.size() < MessageBudget::Groups && !std::ranges::contains(roots, index))
+            roots.push_back(index);
+    };
+    if (report.hypotheses.empty())
+        return roots;
+    offer(0);
+    for (const bool fixed : {false, true})
+    {
+        for (std::size_t i = 0; i < report.hypotheses.size(); ++i)
+        {
+            const FramingHypothesis& group = report.hypotheses[i];
+            if (group.region.lengths.total != report.sizeBytes || group.region.lengths.count < 3)
+                continue;
+            const bool stride = std::ranges::any_of(group.rules, [](const RuleObservation& r)
+                                                    { return std::holds_alternative<FixedObservation>(r.detail); });
+            if (stride == fixed && (group.BestRule().support != Support::Weak ||
+                                    report.hypotheses.front().BestRule().support == Support::Weak))
+            {
+                offer(i);
+                break;
+            }
+        }
+    }
+    for (std::size_t i = 0; i < report.hypotheses.size() && roots.size() < MessageBudget::Groups; ++i)
+        offer(i);
+    return roots;
+}
+
+class PlanBuilder final
+{
+public:
+    PlanBuilder(const BoundaryReport& report, SearchSummary& summary) : report_(report), summary_(summary)
+    {
+    }
+
+    std::vector<ReplayPlan> Collect()
+    {
+        if (report_.hypotheses.size() > MessageBudget::Groups)
+            summary_.Limit("BOUNDARY_GROUPS");
+        for (std::size_t index : SelectRoots(report_))
+        {
+            const FramingHypothesis& group = report_.hypotheses[index];
+            const std::size_t id = index + 1;
+            std::vector<ReplayPlan> views;
+            for (std::size_t i = 0; i < group.rules.size(); ++i)
+            {
+                const RuleObservation& observation = group.rules[i];
+                const FramingRule rule = observation.Rule();
+                std::vector<ReplayPlan>::iterator view = std::ranges::find_if(
+                    views, [&](const ReplayPlan& plan) { return SameView(plan.rules.front(), rule); });
+                if (view == views.end())
+                {
+                    if (views.size() == MessageBudget::Groups)
+                    {
+                        summary_.Limit("LOGICAL_VIEWS");
+                        continue;
+                    }
+                    ReplayPlan& plan = views.emplace_back();
+                    plan.group = &group;
+                    plan.info.boundaryId = id;
+                    plan.info.range = group.region.range;
+                    plan.info.support = observation.support;
+                    plan.info.validationStart = report_.sampleBytes;
+                    plan.info.periodic = report_.repeatedUnit.has_value();
+                    plan.info.local = group.region.range.begin != 0 || group.region.range.end != report_.sizeBytes ||
+                                      group.region.lengths.total < report_.sizeBytes - report_.sizeBytes / 2;
+                    view = views.end() - 1;
+                }
+                if (view->rules.size() >= 64)
+                {
+                    summary_.Limit("FRAMING_RULES");
+                    continue;
+                }
+                if (const ValidationEvidence* evidence = observation.Validation())
+                    view->info.validationStart = std::max(view->info.validationStart, evidence->validationStart);
+                view->info.ruleIds.push_back(i + 1);
+                view->rules.push_back(rule);
+                view->strengths.push_back(observation.support);
+            }
+            for (ReplayPlan& view : views)
+            {
+                view.info.id = plans_.size() + 1;
+                plans_.push_back(view);
+                Descend(view, group.nested);
+            }
+        }
+        return std::move(plans_);
+    }
+
+private:
+    void Descend(const ReplayPlan& parent, const std::vector<NestedStructure>& children)
+    {
+        std::size_t index = 0;
+        for (const NestedStructure& child : children)
+        {
+            ++index;
+            if (!std::ranges::contains(parent.info.ruleIds, child.parentRule))
+                continue;
+            if (nested_ >= 12)
+            {
+                summary_.Limit("NESTED_SCOPES");
+                return;
+            }
+            ReplayPlan plan{};
+            plan.group = parent.group;
+            plan.path = parent.path;
+            plan.path.push_back(&child);
+            plan.info = parent.info;
+            plan.info.id = plans_.size() + 1;
+            plan.info.parentId = parent.info.id;
+            plan.info.parentRule = child.parentRule;
+            plan.info.path.push_back(index);
+            plan.info.support = std::max(parent.info.support, child.support);
+            plan.info.ruleIds = {1};
+            plan.rules = {child.rule};
+            plan.strengths = {plan.info.support};
+            for (std::size_t i = 0; i < child.alternatives.size(); ++i)
+            {
+                if (!SameView(child.rule, child.alternatives[i]))
+                {
+                    summary_.Limit("CHILD_VIEWS");
+                    continue;
+                }
+                plan.rules.push_back(child.alternatives[i]);
+                plan.info.ruleIds.push_back(i + 2);
+                plan.strengths.push_back(plan.info.support);
+            }
+            const FramingRegion& region = plan.group->region;
+            const std::vector<ByteRange> spans =
+                parent.path.empty() ? AnalysisScope::ParentSpans(region, plan.info.validationStart) : parent.parents;
+            for (const ByteRange span : spans)
+            {
+                if (span.Size() > 1024 * 1024 || !budget_.TryConsumeNestedBytes(span.Size()))
+                {
+                    summary_.Limit("NESTED_BYTES");
+                    plan.info.limited = true;
+                    continue;
+                }
+                plan.parents.push_back(span);
+            }
+            if (plan.parents.size() < region.lengths.count)
+            {
+                summary_.Limit("PARENT_SAMPLE");
+                plan.info.limited = true;
+            }
+            if (plan.parents.empty())
+                continue;
+            ++nested_;
+            plans_.push_back(plan);
+            Descend(plan, child.children);
+        }
+    }
+    const BoundaryReport& report_;
+    SearchSummary& summary_;
+    std::vector<ReplayPlan> plans_;
+    AnalysisBudget budget_;
+    std::size_t nested_ = 0;
+};
+} // namespace
+
+std::vector<ReplayPlan> ReplayPlan::Select(const BoundaryReport& report, SearchSummary& summary)
+{
+    return PlanBuilder(report, summary).Collect();
+}
+} // namespace protolens::analysis::message

@@ -20,6 +20,9 @@ import protolens.cli.command;
 import protolens.cli.command_chain;
 import protolens.cli.commands.message;
 import protolens.cli.commands.message.boundary;
+import protolens.cli.commands.message.output;
+import protolens.cli.commands.message.type;
+import protolens.cli.commands.message.relation;
 
 namespace protolens::application
 {
@@ -54,6 +57,8 @@ int Application::Run(std::span<const std::string_view> args) const
         std::vector<std::unique_ptr<cli::Command>> commands;
         commands.push_back(std::make_unique<cli::MessageCommand>());
         commands.push_back(std::make_unique<cli::BoundaryCommand>());
+        commands.push_back(std::make_unique<cli::TypeCommand>());
+        commands.push_back(std::make_unique<cli::RelationCommand>());
         const cli::CommandChain chain(std::move(commands));
         const cli::CommandContext context(out_, err_, engine_);
         const cli::CommandResult result = chain.Dispatch(*instruction, context);
@@ -70,12 +75,17 @@ int Application::Run(std::span<const std::string_view> args) const
             {
                 err_ << "cli.output_failed: Cannot write command output\n";
             }
-            else if (const std::optional<analysis::message::boundary::BoundaryFailure> reason =
-                         handled->result.error().As<analysis::message::boundary::BoundaryFailure>())
+            else if (const std::optional<cli::MessageFailure> failure =
+                         handled->result.error().As<cli::MessageFailure>())
             {
-                constexpr std::array messages{"Invalid period limit", "Cannot open input file",
-                                              "Cannot read input file", "Input changed during boundary analysis"};
-                err_ << "message boundary: " << messages[std::to_underlying(*reason)] << '\n';
+                constexpr std::array operations{"boundary", "type", "relation"};
+                const bool framing = failure->operation == cli::MessageOperation::Boundary;
+                const std::array messages{"Invalid period limit", "Cannot open input file", "Cannot read input file",
+                                          framing ? "Input changed during boundary analysis"
+                                                  : "Input changed during analysis",
+                                          "Inconsistent message replay"};
+                err_ << "message " << operations[std::to_underlying(failure->operation)] << ": "
+                     << messages[std::to_underlying(failure->reason)] << '\n';
             }
             else
             {

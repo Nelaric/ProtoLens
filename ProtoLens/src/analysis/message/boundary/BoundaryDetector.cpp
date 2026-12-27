@@ -22,8 +22,8 @@ namespace
 class BoundaryAnalysis final
 {
 public:
-    BoundaryAnalysis(const AnalysisEngine& engine, InputFile input, const BoundaryRequest& request)
-        : engine_(engine), input_(std::move(input)), request_(request)
+    BoundaryAnalysis(const AnalysisEngine& engine, const InputFile& input, const BoundaryRequest& request)
+        : engine_(engine), input_(input), request_(request)
     {
     }
 
@@ -56,12 +56,22 @@ public:
 
 private:
     const AnalysisEngine& engine_;
-    InputFile input_;
+    const InputFile& input_;
     const BoundaryRequest& request_;
 };
 } // namespace
 
 Result<BoundaryReport> BoundaryDetector::Run(const BoundaryRequest& request) const
+{
+    Result<FramedInput> framed = Inspect(request);
+    if (!framed)
+    {
+        return std::unexpected(framed.error());
+    }
+    return std::move(framed->report);
+}
+
+Result<FramedInput> BoundaryDetector::Inspect(const BoundaryRequest& request) const
 {
     if (request.maxPeriod < 2 || request.maxPeriod > 65536)
     {
@@ -72,6 +82,11 @@ Result<BoundaryReport> BoundaryDetector::Run(const BoundaryRequest& request) con
     {
         return std::unexpected(input.error());
     }
-    return BoundaryAnalysis(engine_, std::move(*input), request).Execute();
+    Result<BoundaryReport> report = BoundaryAnalysis(engine_, *input, request).Execute();
+    if (!report)
+    {
+        return std::unexpected(report.error());
+    }
+    return FramedInput{std::move(*input), std::move(*report)};
 }
 } // namespace protolens::analysis::message::boundary

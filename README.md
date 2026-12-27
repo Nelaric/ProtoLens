@@ -16,7 +16,7 @@
 
 拿到一组没有格式说明的二进制报文，怎样判断消息从哪里开始、在哪里结束？哪些字节记录了长度，哪些可能表示消息类型？ProtoLens 的目标是让 AI 对照多条报文提出假设，标出支持或反驳每种假设的字节，帮助分析者选择下一条值得采集的样本。
 
-**项目状态**　ProtoLens 尚未发布。命令行可以从原始二进制流推断定长、长度字段、分隔符、消息标记和转义报文的边界，还能分析报文内的子消息。AI 辅助分析仍在开发中。
+**项目状态**　ProtoLens 尚未发布。命令行可以从原始二进制流推断报文边界、类型和报文间的关联，也能分析嵌套的子消息。AI 辅助分析仍在开发中。
 
 ## 如何判断长度字段占几个字节？
 
@@ -58,9 +58,11 @@ mcpp test
 mcpp run -q -- --help
 mcpp run -q -- --version
 mcpp run -q -- help message boundary
+mcpp run -q -- help message type
+mcpp run -q -- help message relation
 ```
 
-无参数、`help`、`-h` 和 `--help` 均显示帮助。`version`、`-V` 和 `--version` 均输出 `ProtoLens v0.2.0`。
+无参数、`help`、`-h` 和 `--help` 均显示帮助。`version`、`-V` 和 `--version` 均输出 `ProtoLens v0.2.1`。
 
 全局选项 `-j N` 或 `--threads N` 设置所有任务共享的工作线程总数。也可写成 `-j8` 或 `--threads=8`。每次调用只能指定一次，取值为正整数。默认将逻辑处理器数乘以 0.9 后向下取整，至少使用 1 个工作线程。例如，32 个逻辑处理器默认使用 28 个工作线程。
 
@@ -133,6 +135,53 @@ JSON 的 `hypotheses[].nested_structures` 通过 `parent_rule_id` 关联到当�
 `WEAK` 表示证据有限，`SUPPORTED` 和 `STRONG` 表示得到了更充分的支持。覆盖整个文件也可能只是巧合。报告中的 `ambiguities` 和 `suggestions` 说明如何进一步区分解释，`counterexamples` 和 `divergences` 保存被否定的预测或首次不同的终点。
 
 候选发现对不足 512 字节的输入使用整个样本，更长的输入使用约前四分之三，最多 1 MiB。用来提名规则的字节不重复计入该规则的独立验证。模式搜索宽度为 1 到 8 字节。每层最多选择 3 组父假设，最多向下分析 2 层子消息，采集和重放父消息受数量及字节预算约束。查看 `search` 中各方法的 `truncated`、`limits` 以及 `discovery.patterns.truncated` 可以了解哪些搜索受到限制。
+
+### 推断报文类型和关联
+
+三个 `message` 子命令都直接读取原始二进制文件。运行 `type` 会自动推断边界，运行 `relation` 还会在同一次调用中建立候选类型。无需保存或传入前一步的报告。
+
+```sh
+mcpp run -q -- message type stream.bin
+mcpp run -q -- message relation stream.bin
+mcpp run -q -- -j4 message type stream.bin --format=json
+mcpp run -q -- message relation stream.bin -o relations.json
+```
+
+两个命令共用 `boundary` 的 `--max-period`、`--format` 和 `-o` 约定。`--max-period` 只影响定长边界搜索。默认不写文件。报告可能包含原始报文、类型值和关联键，分享前请检查内容。
+
+#### 为什么相邻报文不一定配对
+
+以下示例在 PowerShell 中生成四条交错出现的虚构报文。每行一条，首字节的相对偏移为 0。
+
+```powershell
+$sample = New-TemporaryFile
+try {
+    $bytes = [byte[]](
+        0xAA, 0x55, 0x03, 0x10, 0x31, 0xF1,
+        0xAA, 0x55, 0x04, 0x10, 0x32, 0xF2, 0x64,
+        0xAA, 0x55, 0x03, 0x90, 0x32, 0x00,
+        0xAA, 0x55, 0x04, 0x90, 0x31, 0x01, 0x65
+    )
+    [System.IO.File]::WriteAllBytes($sample.FullName, $bytes)
+    mcpp run -q -- message type $sample.FullName
+    mcpp run -q -- message relation $sample.FullName
+} finally {
+    Remove-Item -LiteralPath $sample.FullName
+}
+```
+
+首选切分下，偏移 3 的 `10` 和 `90` 将报文分为两组。这个字节的最高位和偏移 5 的高半字节也能得到相同分组。查看类型报告的 `rules` 可以比较这些解释。类型编号只在所属假设内有效。
+
+| 来源范围 | 目标范围 | 偏移 4 的相同字节 | 相隔报文序号 |
+| --- | --- | --- | ---: |
+| `[0,6)` | `[19,26)` | `31` | 3 |
+| `[6,13)` | `[13,19)` | `32` | 1 |
+
+`FIELD_MATCH` 记录字段之间的匹配，`PAIR` 要求两边都只有一个可选实例。同一个键同时对应多条报文时会报告歧义。文件顺序本身无法确定通信方向、时延、请求与响应的业务角色。
+
+这四条报文都用于发现候选，证据为 `WEAK`。查看 JSON 时应分别检查 `discovery` 和 `validation`。留出样本为零表示还没有独立验证。建议继续采集多个同时进行的交互，让关联键、类型值和完成顺序分别变化。
+
+更多说明见[报文分析模块](Docs/Modules/Message/README.zh-CN.md)，包含嵌套范围、对照方法、证据等级、搜索预算和报告引用规则。
 
 ## 开发环境
 

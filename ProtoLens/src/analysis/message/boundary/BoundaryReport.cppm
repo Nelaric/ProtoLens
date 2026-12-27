@@ -47,7 +47,8 @@ enum class BoundaryFailure : std::uint32_t
     InvalidPeriod, ///< Limit outside bounds.
     Open,          ///< Unreadable input.
     Read,          ///< Incomplete file read.
-    Changed        ///< Metadata changed.
+    Changed,       ///< Metadata changed.
+    Replay         ///< Inconsistent cuts.
 };
 } // namespace protolens::analysis::message::boundary
 

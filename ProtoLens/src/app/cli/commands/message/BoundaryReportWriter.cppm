@@ -9,6 +9,7 @@ export module protolens.cli.commands.message.writer;
 import std;
 import protolens.core.result;
 import protolens.analysis.message.boundary.report;
+import protolens.analysis.message.boundary.rule;
 
 export namespace protolens::cli
 {
@@ -16,6 +17,14 @@ export namespace protolens::cli
 class BoundaryReportWriter final
 {
 public:
+    /**
+     * @brief Share the exact framing parameters between JSON reports.
+     * @param out Destination inside an object, after any separator.
+     * @param rule One complete interpretation.
+     * @sideeffects Append JSON members without enclosing braces.
+     */
+    static void WriteRuleMembers(std::ostream& out, const analysis::message::boundary::FramingRule& rule);
+
     /**
      * @brief Render once, publishing a file only if its name is free.
      * @param report Finished observations.
@@ -26,16 +35,5 @@ public:
      */
     [[nodiscard]] static Result<void> Write(const analysis::message::boundary::BoundaryReport& report,
                                             std::ostream& out, const std::filesystem::path& path, bool json);
-
-private:
-    /**
-     * @brief Publish a fully written temporary at an unused path.
-     * @param path Requested destination for the new file.
-     * @param report Complete results, borrowed until publication.
-     * @param json Use structured output.
-     * @return Success or an output failure without replacing a file.
-     */
-    [[nodiscard]] static Result<void> WriteFile(const std::filesystem::path& path,
-                                                const analysis::message::boundary::BoundaryReport& report, bool json);
 };
 } // namespace protolens::cli

@@ -7,4 +7,4 @@
 export module protolens.analysis;
 
 export import protolens.analysis.engine;
-export import protolens.analysis.message.boundary;
+export import protolens.analysis.message;
