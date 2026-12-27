@@ -7,6 +7,9 @@
 module protolens.analysis.message.relation;
 
 import std;
+import protolens.analysis.message.periodic.evidence;
+import protolens.analysis.message.periodic.report;
+import protolens.analysis.message.type.report;
 import protolens.analysis.message.record;
 import protolens.analysis.message.relation.report;
 import protolens.analysis.message.boundary.hypothesis;
@@ -79,24 +82,40 @@ std::optional<Field> Counter(const LabeledRows& data)
     return {};
 }
 
-bool Periodic(const LabeledRows& data)
+std::optional<bool> Scheduled(const RelationBlock& block, const RelationRule& rule, std::size_t i)
 {
-    for (std::size_t stride = 1; stride <= MessageBudget::Sequence && stride * 3 <= data.rows.size(); ++stride)
+    const Schedule& schedule = rule.schedule;
+    std::optional<bool> expected;
+    const auto compare = [&](std::size_t j)
     {
-        bool same = true;
-        std::size_t tested = 0;
-        for (std::size_t i = stride; i < data.rows.size() && same; ++i)
+        const MessageRecord& row = block.data.rows[j];
+        const std::uint64_t index = row.ordinal - block.origin;
+        if (!schedule.phases.empty())
         {
-            if (data.Together(i - stride, i))
-            {
-                same = data.labels[i] && data.labels[i] == data.labels[i - stride];
-                ++tested;
-            }
+            const std::uint32_t mode = schedule.phases[index % schedule.phases.size()];
+            if (mode)
+                expected = expected.value_or(false) || rule.To(mode);
         }
-        if (same && tested >= stride * 2)
-            return true;
-    }
-    return false;
+        if (schedule.period)
+            expected = expected.value_or(false) || index % schedule.period == schedule.phase;
+        if (schedule.nanoseconds && row.context.timestamp && row.Sequence() == schedule.sequence &&
+            *row.context.timestamp >= schedule.epoch)
+        {
+            const std::uint64_t offset = (*row.context.timestamp - schedule.epoch) % schedule.nanoseconds;
+            expected =
+                expected.value_or(false) || std::min(offset, schedule.nanoseconds - offset) <= schedule.tolerance;
+        }
+    };
+    if (rule.kind == Kind::Sequence)
+        compare(i + rule.window);
+    else
+        for (std::size_t k = 1; k <= rule.window; ++k)
+        {
+            compare(i + k);
+            if (rule.kind == Kind::CoOccurrence)
+                compare(i - k);
+        }
+    return expected;
 }
 
 struct Observation
@@ -109,10 +128,24 @@ struct Observation
 };
 
 /// Unknown type assignments occupy real positions. Do not close gaps.
-Observation Inspect(const RelationRule& rule, const LabeledRows& data, std::size_t i)
+Observation Inspect(const RelationRule& rule, const LabeledRows& data, std::size_t i, std::uint64_t origin = 1,
+                    std::span<const std::string> labels = {})
 {
     const std::size_t size = data.rows.size();
     Observation observation{};
+    const auto target = [&](std::size_t pos)
+    {
+        if (!data.labels[pos])
+        {
+            observation.unknown = true;
+            return false;
+        }
+        if (!rule.To(data.labels[pos]))
+            return false;
+        const auto accepted = Applies(rule.targetCondition, data.rows[pos], data.labels[pos], origin, labels);
+        observation.unknown |= !accepted.has_value();
+        return accepted.value_or(false);
+    };
     if (rule.kind == Kind::Repeat)
     {
         observation.source = true;
@@ -136,7 +169,7 @@ Observation Inspect(const RelationRule& rule, const LabeledRows& data, std::size
         observation.unknown = true;
         return observation;
     }
-    observation.source = data.labels[i] == rule.source;
+    observation.source = rule.From(data.labels[i]);
     if (i + rule.window >= size || !data.Together(i, i + rule.window))
         return observation;
     if (rule.kind == Kind::Sequence)
@@ -154,8 +187,8 @@ Observation Inspect(const RelationRule& rule, const LabeledRows& data, std::size
             return observation;
         }
         observation.first = i + rule.window;
-        observation.count = data.labels[observation.first] == rule.target;
-        observation.eligible = true;
+        observation.count = target(observation.first);
+        observation.eligible = !observation.unknown;
         return observation;
     }
     const bool both = rule.kind == Kind::CoOccurrence;
@@ -167,7 +200,7 @@ Observation Inspect(const RelationRule& rule, const LabeledRows& data, std::size
         {
             if (!data.labels[j])
                 observation.unknown = true;
-            if (data.labels[j] == rule.target && !observation.count++)
+            if (target(j) && !observation.count++)
                 observation.first = j;
         };
         probe(i + distance);
@@ -353,9 +386,6 @@ std::vector<RelationRule> DiscoverOrder(const LabeledRows& data, Summary& search
             }
             Sequences(data, rules, search);
         }
-        const bool periodic = Periodic(data);
-        for (RelationRule& rule : rules)
-            rule.periodic = periodic;
     }
     else
         Repeats(data, rules, search);
@@ -363,40 +393,192 @@ std::vector<RelationRule> DiscoverOrder(const LabeledRows& data, Summary& search
     return rules;
 }
 
+void ControlOrder(std::span<RelationRule> rules, const LabeledRows& data,
+                  std::span<const periodic::PeriodicHypothesis> schedules)
+{
+    if (!data.trial || data.rows.size() < 8)
+        return;
+    std::vector<periodic::Point> points;
+    std::size_t origin = 0;
+    for (std::size_t i = 0; i < data.rows.size(); ++i)
+    {
+        if (i && !data.Together(i - 1, i))
+            origin = i;
+        const std::uint32_t label = data.labels[i];
+        points.push_back({label ? std::optional<std::uint64_t>{label} : std::nullopt, i - origin, data.segments[i]});
+    }
+    periodic::PeriodicHypothesis cycle;
+    std::vector<std::uint32_t> phases;
+    if (periodic::FitCycle(points, cycle))
+        for (const periodic::Phase& phase : cycle.rule.phases)
+            phases.push_back(phase.known ? static_cast<std::uint32_t>(phase.value) : 0);
+    // An individual event can be scheduled even when the other slots
+    // contain many unrelated types. Match its observed membership to a
+    // label, so an equivalent encoding receives the same control.
+    std::map<std::uint32_t, Schedule> events;
+    for (const periodic::PeriodicHypothesis& h : schedules)
+    {
+        const periodic::PeriodicRule& r = h.rule;
+        if (!h.confirmed || !r.identifier || r.source || r.direction)
+            continue;
+        std::optional<std::uint32_t> label;
+        std::size_t hits = 0;
+        bool valid = true;
+        for (std::size_t i = 0; i < data.rows.size(); ++i)
+        {
+            const type::Selection selection = type::Select(r.selector, data.rows[i]);
+            if (selection.state != type::Assignment::Assigned || selection.value != *r.identifier)
+                continue;
+            if (!data.labels[i] || (label && *label != data.labels[i]))
+            {
+                valid = false;
+                break;
+            }
+            label = data.labels[i];
+            ++hits;
+        }
+        if (!valid || !label || hits < 4 || hits != static_cast<std::size_t>(std::ranges::count(data.labels, *label)))
+            continue;
+        Schedule& event = events[*label];
+        if (r.axis == periodic::Axis::Timestamp && !event.nanoseconds)
+        {
+            event.nanoseconds = r.period;
+            event.epoch = r.phase;
+            event.tolerance = r.tolerance;
+            event.sequence = data.rows.front().Sequence();
+        }
+        if (r.axis == periodic::Axis::RecordOrdinal && !event.period)
+        {
+            event.period = r.period;
+            event.phase = r.phase;
+        }
+    }
+    for (RelationRule& rule : rules)
+    {
+        rule.schedule = rule.targetCondition.categories.size() > 1 ? Schedule{} : events[rule.target];
+        rule.schedule.phases = phases;
+        rule.periodic = !phases.empty() || rule.schedule.period || rule.schedule.nanoseconds;
+    }
+}
+
 void ObserveOrder(const RelationBlock& block, Trial& trial)
 {
-    const LabeledRows& data = block.data;
+    const auto& data = block.data;
     Relationship& result = trial.result;
-    const RelationRule& rule = result.rule;
-    RelationEvidence& evidence = block.validation ? result.validation : result.discovery;
-    Prediction& p = evidence.prediction;
+    const auto& rule = result.rule;
+    auto& evidence = block.validation ? result.validation : result.discovery;
+    auto& p = evidence.prediction;
+    const bool repeat = rule.kind == Kind::Repeat;
+    const auto left = rule.kind == Kind::CoOccurrence && block.begin >= rule.window ? block.begin - rule.window : 0;
+    const auto ownedEnd =
+        block.begin + std::min(block.end - block.begin, MessageBudget::ValidationRows - trial.sampled);
+    TestBlock* sample = nullptr;
+    if (block.validation && ownedEnd > block.begin)
+    {
+        sample = &trial.sample.emplace_back();
+        sample->origin = data.rows[left].ordinal;
+        const auto last = std::min(data.rows.size(), ownedEnd + rule.window);
+        for (std::size_t pos = left; pos < last; ++pos)
+        {
+            const auto& row = data.rows[pos];
+            auto& saved = sample->rows.emplace_back();
+            saved.label = data.labels[pos];
+            saved.sender = row.context.source;
+            saved.direction = row.context.direction;
+            saved.phase = rule.schedule.phases.empty() ? 0 : (row.ordinal - block.origin) % rule.schedule.phases.size();
+            saved.owned = pos >= block.begin && pos < ownedEnd;
+            saved.targetKnown =
+                Applies(rule.targetCondition, row, saved.label, block.origin, trial.labels).value_or(false);
+            saved.sourceKnown =
+                Applies(rule.sourceCondition, row, saved.label, block.origin, trial.labels).value_or(false);
+        }
+        trial.sampled += ownedEnd - block.begin;
+    }
     for (std::size_t i = block.begin; i < block.end; ++i)
     {
-        const Observation o = Inspect(rule, data, i);
-        if (!o.eligible)
+        const auto& row = data.rows[i];
+        const auto o = Inspect(rule, data, i, block.origin, trial.labels);
+        const auto accepted = Applies(rule.sourceCondition, row, data.labels[i], block.origin, trial.labels);
+        RelationExample event{};
+        event.source = row.raw;
+        event.validation = block.validation;
+        event.from = Locate(row, data.labels[i]);
+        Decision decision{};
+        decision.segment = block.origin;
+        const auto reject = [&](Outcome state, std::string_view reason)
         {
-            if (o.unknown)
-                ++evidence.unknown;
-            else if (o.source)
-                ++evidence.incomplete;
+            event.reason = reason;
+            decision.state = state;
+            RecordDecision(trial, row, decision, event);
+            if (trial.specified && state != Outcome::Filtered)
+                if (auto* slot = ExampleSlot(result.failures, block.validation, MessageBudget::Failures))
+                    *slot = event;
+        };
+        if (!o.source && accepted == false)
+            continue;
+        if (o.source && accepted == false)
+        {
+            ++evidence.notApplicable;
+            evidence.conditionHits += o.count > 0;
+            reject(Outcome::Filtered, "NOT_APPLICABLE");
             continue;
         }
+        if (!o.eligible || !accepted)
+        {
+            if (o.unknown || !accepted)
+            {
+                ++evidence.unknown;
+                if (o.source)
+                    reject(Outcome::Unknown, "UNKNOWN_COMPETITOR");
+            }
+            else if (o.source)
+            {
+                ++evidence.incomplete;
+                reject(Outcome::Incomplete, "INCOMPLETE_WINDOW");
+            }
+            continue;
+        }
+        if (sample && i < ownedEnd)
+            sample->rows[i - left].eligible = true;
         if (!o.source)
         {
             ++p.controls;
             p.background += o.count != 0;
             continue;
         }
-        if (rule.kind == Kind::Repeat && i + 2 * rule.window < data.rows.size())
+        if (repeat && i + 2 * rule.window < data.rows.size())
         {
-            ++p.controls;
+            bool hit = false, known = true;
             for (std::size_t j = i + rule.window + 1; j <= i + 2 * rule.window; ++j)
             {
-                if (Same(data.rows[i], data.rows[j], rule))
+                known &= Comparable(data.rows[j], rule.repeat);
+                hit |= Same(row, data.rows[j], rule);
+            }
+            if (hit || known)
+            {
+                ++p.controls;
+                p.background += hit;
+                evidence.sameOrigins = true;
+                evidence.controlOnlyHits += o.count > 0;
+                if (sample && i < ownedEnd)
                 {
-                    ++p.background;
-                    break;
+                    auto& item = sample->rows[i - left];
+                    item.value = o.count != 0;
+                    item.target = hit;
+                    item.targetKnown = true;
+                    item.sourceMask = 1;
                 }
+            }
+        }
+        if (rule.periodic)
+        {
+            const auto expected = Scheduled(block, rule, i);
+            if (expected)
+            {
+                ++evidence.scheduled.eligible;
+                ++evidence.scheduled.controls;
+                evidence.scheduled.matched += o.count != 0;
+                evidence.scheduled.background += *expected && o.count != 0;
             }
         }
         ++p.eligible;
@@ -404,19 +586,28 @@ void ObserveOrder(const RelationBlock& block, Trial& trial)
         if (o.count)
         {
             ++p.matched;
-            const std::size_t distance = i < o.first ? o.first - i : i - o.first;
-            ++evidence.distances[static_cast<unsigned>(distance)];
-            if (RelationExample* example = ExampleSlot(result.examples, block.validation))
-                *example = {data.rows[i].raw, data.rows[o.first].raw, {}, {}, distance, {}, {}, {}, block.validation};
+            evidence.edgeCount += o.count;
+            decision.state = Outcome::Matched;
+            decision.target = data.rows[o.first].ordinal;
+            event.distance = i < o.first ? o.first - i : i - o.first;
+            event.target = data.rows[o.first].raw;
+            event.to = Locate(data.rows[o.first], data.labels[o.first]);
+            ++evidence.distances[static_cast<std::uint32_t>(event.distance)];
+            if (auto* slot = ExampleSlot(result.examples, block.validation))
+                *slot = event;
         }
         else
         {
             ++evidence.unmatched;
-            if (RelationExample* example = ExampleSlot(result.failures, block.validation, MessageBudget::Failures))
-                *example = {
-                    data.rows[i].raw, data.rows[i + rule.window].raw, {}, {}, rule.window, {}, {}, "PREDICTION_MISSED",
-                    block.validation};
+            decision.state = Outcome::Missed;
+            event.target = data.rows[i + rule.window].raw;
+            event.to = Locate(data.rows[i + rule.window], data.labels[i + rule.window]);
+            event.distance = rule.window;
+            event.reason = "PREDICTION_MISSED";
+            if (auto* slot = ExampleSlot(result.failures, block.validation, MessageBudget::Failures))
+                *slot = event;
         }
+        RecordDecision(trial, row, decision, event);
     }
 }
 } // namespace protolens::analysis::message::relation

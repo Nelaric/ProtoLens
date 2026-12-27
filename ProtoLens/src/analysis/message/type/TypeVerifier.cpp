@@ -28,6 +28,8 @@ struct Profile
     MessageType type;
     std::array<std::vector<std::byte>, 32> features;
     std::array<ComparisonCell, 32> cells{};
+    std::vector<std::size_t> offsets;
+    std::bitset<32> selectorColumns;
 
     void Observe(const MessageRecord& row, const Selection& selected)
     {
@@ -42,23 +44,37 @@ struct Profile
         else
             type.lengthsLimited = true;
         if (TypeExample* example = ExampleSlot(type.examples, row.validation))
+        {
             *example = {row.raw, selected.spans, row.Preview(), Assignment::Assigned, selected.value, row.validation};
+            example->ordinal = row.ordinal;
+            example->parent = row.parent;
+            example->parts = selected.parts;
+            example->operands = selected.operands;
+            example->label = type.id;
+        }
         // Histograms describe the bounded preview population, never the
         // evidence for a prediction. Exact class and length totals stream.
         if (type.count <= 256)
         {
-            for (std::size_t i = 0; i < features.size(); ++i)
+            for (std::size_t i = 0; i < offsets.size(); ++i)
             {
                 ComparisonCell& cell = cells[i];
                 cell.type = type.id;
-                if (i >= row.length)
+                const auto offset = offsets[i];
+                const Symbol* part = row.At(offset);
+                if (offset >= row.length)
                     ++cell.missing;
-                else if (!row.symbols[i].known)
+                else if (!part || !part->known)
                     ++cell.unknown;
                 else
                 {
                     ++cell.known;
-                    features[i].push_back(row.symbols[i].value);
+                    features[i].push_back(part->value);
+                    if (std::ranges::any_of(selected.spans,
+                                            [&](ByteRange span) {
+                                                return span.begin < part->begin + part->width && part->begin < span.end;
+                                            }))
+                        selectorColumns.set(i);
                 }
             }
         }
@@ -69,7 +85,7 @@ struct Profile
         type.support = type.validation < 4
                            ? Support::Weak
                            : std::max(partition, type.validation < 12 ? Support::Supported : Support::Strong);
-        for (std::size_t i = 0; i < features.size(); ++i)
+        for (std::size_t i = 0; i < offsets.size(); ++i)
         {
             const std::vector<std::byte>& values = features[i];
             if (values.empty())
@@ -84,7 +100,7 @@ struct Profile
             }
             const std::array<unsigned, 256>::const_iterator best = std::ranges::max_element(histogram);
             const std::uint8_t mask = static_cast<std::uint8_t>(~different);
-            const Feature feature{{Anchor::RecordStart, static_cast<int>(i)},
+            const Feature feature{{Anchor::RecordStart, static_cast<int>(offsets[i])},
                                   static_cast<std::uint8_t>(best - histogram.cbegin()),
                                   mask,
                                   distinct,
@@ -126,8 +142,76 @@ std::optional<Measurement> Independent(const TypeModel& model, const Predictor& 
     return value;
 }
 
+/**
+ * @brief Counts every event. Keep rare failure kinds even when the first
+ * rows all fail alike.
+ */
+struct FailureLog
+{
+    Failures counts;
+    std::optional<std::pair<std::uint32_t, std::uint64_t>> previous;
+
+    void Record(const MessageRecord& row, const Selection& selection, Assignment state, std::uint32_t label = 0,
+                const Target* target = nullptr, const Measurement* observed = nullptr, std::uint64_t expected = 0,
+                std::string_view reason = {})
+    {
+        constexpr std::array codes{"PREDICTION_MISSED",    "UNSEEN_VALUE", "MISSING_FIELD", "UNKNOWN_VALUE",
+                                   "AMBIGUOUS_ASSIGNMENT", "UNCLASSIFIED", "NOT_APPLICABLE"};
+        if (reason.empty())
+        {
+            reason = codes[std::to_underlying(state)];
+            if (state == Assignment::Unclassified)
+            {
+                if (selection.failure == FieldState::Invalid)
+                    reason = "INVALID_ENCODING";
+                if (selection.failure == FieldState::Excluded)
+                    reason = "FIELD_EXCLUDED";
+                if (selection.failure == FieldState::Unavailable)
+                    reason = "FIELD_UNAVAILABLE";
+                if (selection.failure == FieldState::Structural)
+                    reason = "FIELD_PROTECTED";
+            }
+        }
+        const bool first = !counts.reasons[std::string(reason)]++;
+        const std::pair identity{row.context.file, row.raw.begin};
+        if (previous != identity)
+            ++counts.records;
+        previous = identity;
+        TypeExample* example = ExampleSlot(counts.examples, row.validation, MessageBudget::Failures);
+        if (!example && first)
+        {
+            for (TypeExample& item : counts.examples)
+            {
+                if (std::ranges::count(counts.examples, item.reason, &TypeExample::reason) > 1)
+                {
+                    example = &item;
+                    break;
+                }
+            }
+        }
+        if (!example)
+            return;
+        *example = {row.raw, selection.spans, row.Preview(), state, selection.value, row.validation};
+        example->file = row.context.file;
+        example->parent = row.parent;
+        example->ordinal = row.ordinal;
+        example->parts = selection.parts;
+        example->operands = selection.operands;
+        example->label = label;
+        example->reason = reason;
+        if (target && observed)
+        {
+            example->target = *target;
+            example->witnessRange = observed->raw;
+            example->expected = expected;
+            example->observed = observed->value;
+        }
+    }
+};
+
 ValidationCheck External(const TypeModel& model, std::string_view file, std::span<const MessageRecord> rows,
-                         std::string_view status)
+                         std::string_view status, FailureLog& failures, std::vector<std::uint8_t>& decisions,
+                         std::span<const std::uint8_t> reference)
 {
     ValidationCheck check{};
     check.kind = "CROSS_FILE";
@@ -139,12 +223,21 @@ ValidationCheck External(const TypeModel& model, std::string_view file, std::spa
     for (const MessageRecord& row : rows)
     {
         const Selection selection = Select(model.evidence.rule, row);
-        if (selection.state == Assignment::NotApplicable)
+        const std::uint32_t label = model.Label(selection);
+        const auto state =
+            !label && selection.state == Assignment::Assigned ? Assignment::UnseenValue : selection.state;
+        decisions.push_back(
+            static_cast<std::uint8_t>(label ? label : MessageBudget::Classes + std::to_underlying(state)));
+        if (!reference.empty() && decisions.back() != reference[decisions.size() - 1])
+            failures.Record(row, selection, state, label, nullptr, nullptr, 0, "EQUIVALENCE_BROKEN");
+        if (state == Assignment::NotApplicable)
             continue;
         ++check.records;
-        const std::uint32_t label = model.Label(selection);
         if (!label)
+        {
+            failures.Record(row, selection, state);
             continue;
+        }
         ++check.classified;
         Sources taken = model.fields ? model.fields->Origins(selection.inputs) : selection.inputs;
         for (const Predictor& target : model.targets)
@@ -153,6 +246,9 @@ ValidationCheck External(const TypeModel& model, std::string_view file, std::spa
             if (!observed || target.modes[label - 1] == std::numeric_limits<std::uint64_t>::max())
                 continue;
             Hit(check.prediction, target.modes[label - 1] == observed->value, target.Control(row) == observed->value);
+            if (target.modes[label - 1] != observed->value)
+                failures.Record(row, selection, Assignment::Assigned, label, &target.target, &*observed,
+                                target.modes[label - 1], "CROSS_FILE_DISAGREEMENT");
         }
     }
     check.passed = check.records >= 16 && Rate(check.classified, check.records) >= 0.8 &&
@@ -177,15 +273,40 @@ struct Trial
     std::uint64_t validMask;
     std::uint32_t group = 0;
     std::uint32_t label = 0;
-    Sources positions;
+    std::vector<std::size_t> offsets;
+    FailureLog failures;
+    FailureLog external;
+    Failures primaryFailures;
+    std::vector<double> reducedHits;
+    bool restored = false;
+    std::vector<Prediction> phases;
+    std::map<std::uint32_t, SubtypeContribution> branches;
 
-    explicit Trial(const TypeModel& frozen)
+    Trial(const TypeModel& frozen, const ReplayPlan& plan)
         : model(frozen), profiles(frozen.vocabulary.size()), order(std::make_unique<OrderProfile>(profiles.size())),
           pooled(frozen.targets.size()), validMask(frozen.mask)
     {
+        // Histograms and comparison columns use logical positions in the same
+        // selected interval as the detector, including sparse interior ranges.
+        if (plan.window)
+            for (const auto& field : plan.window->starts)
+                if (field.anchor == Anchor::RecordStart && field.offset >= 0 && plan.window->Contains(field.offset) &&
+                    offsets.size() < 32)
+                    offsets.push_back(field.offset);
+        if (!plan.window || plan.window->ranges.empty())
+            for (std::size_t i = 0; offsets.size() < 32; ++i)
+                if (!std::ranges::contains(offsets, i))
+                    offsets.push_back(i);
+        phases.resize(frozen.phaseControl);
+        external.counts = frozen.priorFailures;
         hypothesis.rules.push_back(frozen.evidence);
         RuleEvidence& evidence = hypothesis.rules.front();
         evidence.observations = 0;
+        if (evidence.ablation && evidence.ablation->components.size() == 2 &&
+            (std::holds_alternative<CompositeRule>(evidence.rule) || std::holds_alternative<Hierarchy>(evidence.rule)))
+            for (const auto value : evidence.values)
+                branches[static_cast<std::uint32_t>(value >> 32)].support.try_emplace(static_cast<std::uint32_t>(value),
+                                                                                      0);
         TypeValidation& v = hypothesis.validation;
         v.checks = frozen.checks;
         for (const Predictor& predictor : frozen.targets)
@@ -204,17 +325,52 @@ struct Trial
         }
         for (std::size_t i = 0; i < profiles.size(); ++i)
         {
+            profiles[i].offsets = offsets;
             profiles[i].type.id = static_cast<std::uint32_t>(i + 1);
             profiles[i].type.value = evidence.values[i];
         }
     }
 
-    TypeExample* Counterexample(const MessageRecord& row, const Selection& selection, Assignment state)
+    void Restore(const TypeReport& prior, const ReplayPlan& plan)
     {
-        TypeExample* example = ExampleSlot(hypothesis.failures, row.validation, MessageBudget::Failures);
-        if (example)
-            *example = {row.raw, selection.spans, row.Preview(), state, selection.value, row.validation};
-        return example;
+        const RuleAudit& audit = prior.audits.at(model.origin - 1);
+        const auto& partition = prior.hypotheses.at(audit.hypothesis - 1);
+        auto& rule = hypothesis.rules.front();
+        rule.observations = audit.rule.observations;
+        rule.widths = audit.rule.widths;
+        rule.wideValidation = audit.rule.wideValidation;
+        if (rule.ablation)
+            rule.ablation->reducedGain = audit.reducedHits;
+        validMask = 0;
+        for (std::size_t i = 0; i < plan.info.ruleIds.size(); ++i)
+            if (std::ranges::contains(audit.rule.ruleIds, plan.info.ruleIds[i]))
+                validMask |= 1ull << i;
+        predictionRules = audit.predictionRules;
+        phases = audit.phases;
+        branches = audit.branches;
+        failures.counts = audit.primaryFailures;
+        // The partition owns shared class statistics. Wire examples, values,
+        // comparison roles and predictors belong to the actual selector.
+        hypothesis.types = partition.types;
+        for (std::size_t i = 0; i < hypothesis.types.size(); ++i)
+        {
+            auto& category = hypothesis.types[i];
+            category.value = rule.values.at(i);
+            category.examples = audit.classExamples.at(i);
+            category.support = category.validation < 4    ? Support::Weak
+                               : category.validation < 12 ? Support::Supported
+                                                          : Support::Strong;
+        }
+        hypothesis.assignments = audit.assignments;
+        hypothesis.order = audit.order;
+        hypothesis.transitions = partition.transitions;
+        hypothesis.comparison = partition.comparison;
+        for (std::size_t i = 0; i < hypothesis.comparison.size(); ++i)
+            hypothesis.comparison[i].inference = audit.columnRoles.at(i);
+        hypothesis.validation = audit.validation;
+        std::erase_if(hypothesis.validation.checks,
+                      [](const ValidationCheck& check) { return check.kind == "CROSS_FILE" && check.file.empty(); });
+        restored = true;
     }
 
     void FirstTarget(const MessageRecord& row, const Selection& selection, const Predictor& predictor,
@@ -237,15 +393,6 @@ struct Trial
                 }
             }
         }
-        if (value.value != expected)
-        {
-            if (TypeExample* example = Counterexample(row, selection, Assignment::Assigned))
-            {
-                example->witnessRange = value.raw;
-                example->expected = expected;
-                example->observed = value.value;
-            }
-        }
     }
 
     void CheckPredictions(const MessageRecord& row, const Selection& selection, RandomizationRow* random)
@@ -254,6 +401,7 @@ struct Trial
         RuleEvidence& evidence = hypothesis.rules.front();
         Sources taken = model.fields ? model.fields->Origins(selection.inputs) : selection.inputs;
         const std::uint64_t before = v.aggregate.eligible;
+        auto* branch = branches.empty() ? nullptr : &branches.at(selection.parts[0]);
         for (std::size_t i = 0; i < model.targets.size(); ++i)
         {
             const Predictor& target = model.targets[i];
@@ -268,6 +416,21 @@ struct Trial
             const std::uint64_t control = target.Control(row);
             Hit(v.structural[i].counts, expected == value, control == value);
             Hit(v.aggregate, expected == value, control == value);
+            if (!phases.empty())
+                Hit(phases[row.phase.value_or(0) % phases.size()], expected == value, control == value);
+            if (branch && target.reduced.size() == 2)
+            {
+                // Removing operand 1 leaves the major-only control. Compare
+                // on exactly the rows eligible for the full pair.
+                if (v.aggregate.eligible == before + 1)
+                {
+                    ++branch->records;
+                    ++branch->support.at(selection.parts[1]);
+                }
+                Hit(branch->comparison, expected == value, target.reduced[1][label - 1] == value);
+            }
+            if (expected != value)
+                failures.Record(row, selection, Assignment::Assigned, label, &target.target, &*observed, expected);
             Hit(batch, expected == value, control == value);
             pooled[i] += value == target.background;
             if (random)
@@ -319,10 +482,9 @@ struct Trial
         {
             label = static_cast<std::uint32_t>(MessageBudget::Classes) + std::to_underlying(state);
             if (state != Assignment::NotApplicable)
-                Counterexample(row, selection, state);
+                failures.Record(row, selection, state);
             return;
         }
-        positions |= selection.inputs;
         profiles[label - 1].Observe(row, selection);
         if (row.validation)
         {
@@ -333,9 +495,10 @@ struct Trial
 
     void Compare(const Diagnostics* diagnostics)
     {
-        for (std::size_t i = 0; i < 32; ++i)
+        for (std::size_t i = 0; i < offsets.size(); ++i)
         {
-            ColumnComparison column{i, "STRUCTURAL_DIFFERENCE", {}};
+            const auto offset = offsets[i];
+            ColumnComparison column{offset, "STRUCTURAL_DIFFERENCE", {}};
             bool constant = true;
             bool any = false;
             for (const Profile& profile : profiles)
@@ -355,15 +518,15 @@ struct Trial
                 for (const RoleEvidence& role : diagnostics->roles)
                 {
                     if (role.field.anchor == Anchor::RecordStart && role.field.offset >= 0 &&
-                        i >= static_cast<std::size_t>(role.field.offset) && i - role.field.offset < role.width &&
-                        (role.confirmed || role.role == Role::Length))
+                        offset >= static_cast<std::size_t>(role.field.offset) &&
+                        offset - role.field.offset < role.width && (role.confirmed || role.role == Role::Length))
                     {
                         column.inference = RoleCode(role.role);
                         break;
                     }
                 }
             }
-            if (positions[i])
+            if (std::ranges::any_of(profiles, [&](const Profile& profile) { return profile.selectorColumns[i]; }))
                 column.inference = "TYPE_CANDIDATE";
             hypothesis.comparison.push_back(std::move(column));
         }
@@ -413,14 +576,48 @@ struct Trial
         for (std::size_t i = 0; i < plan.info.ruleIds.size(); ++i)
             if (validMask & (1ull << i))
                 e.ruleIds.push_back(plan.info.ruleIds[i]);
-        for (Profile& profile : profiles)
-            hypothesis.types.push_back(profile.Finish(Support::Strong));
-        std::move(*order).Finish(hypothesis);
-        Compare(diagnostics);
-        Summarize();
+        if (!restored)
+        {
+            for (Profile& profile : profiles)
+                hypothesis.types.push_back(profile.Finish(Support::Strong));
+            std::move(*order).Finish(hypothesis);
+            Compare(diagnostics);
+            Summarize();
+        }
+        primaryFailures = failures.counts;
+        // Older independent inputs need not be reopened just to recount their
+        // failures. Their file indexes remain disjoint from the primary.
+        failures.counts.records += external.counts.records;
+        for (const auto& [reason, n] : external.counts.reasons)
+            failures.counts.reasons[reason] += n;
+        const auto& additional = external.counts.examples;
+        const auto reserve = std::min(additional.size(), MessageBudget::Failures / 2);
+        if (failures.counts.examples.size() > MessageBudget::Failures - reserve)
+            failures.counts.examples.resize(MessageBudget::Failures - reserve);
+        failures.counts.examples.append_range(
+            additional | std::views::take(MessageBudget::Failures - failures.counts.examples.size()));
+        hypothesis.failures = failures.counts.examples;
+        if (e.ablation)
+            reducedHits = e.ablation->reducedGain;
         Assess(hypothesis, plan, validMask & predictionRules);
+        if (model.exploratory && (e.external.empty() || std::ranges::any_of(e.external, [](const auto& check)
+                                                                            { return check.status != "PASSED"; })))
+        {
+            e.reasons.push_back("POST_SELECTION_REQUIRES_CONFIRMATION");
+            e.support = hypothesis.support = Support::Weak;
+        }
     }
 };
+
+std::string_view Disposition(const RuleEvidence& rule)
+{
+    if (std::ranges::contains(rule.reasons, "UNNECESSARY_COMPOSITE"))
+        return "REJECTED";
+    if (rule.support == Support::Weak ||
+        std::ranges::any_of(rule.reasons, [](const auto& reason) { return reason.ends_with("_UNSTABLE"); }))
+        return "INCONCLUSIVE";
+    return "ACCEPTED";
+}
 
 bool Publish(Trial& trial, Diagnostics* report, boundary::SearchSummary& search)
 {
@@ -428,9 +625,7 @@ bool Publish(Trial& trial, Diagnostics* report, boundary::SearchSummary& search)
     const bool redundant = std::ranges::contains(e.reasons, "UNNECESSARY_COMPOSITE");
     if (report)
     {
-        const std::string_view decision = redundant                    ? "REJECTED"
-                                          : e.support == Support::Weak ? "INCONCLUSIVE"
-                                                                       : "ACCEPTED";
+        const std::string_view decision = Disposition(e);
         if (e.reasons.empty())
             report->Record("VALIDATION", decision, "INDEPENDENT_EVIDENCE", e.rule);
         for (const std::string& reason : e.reasons)
@@ -472,18 +667,39 @@ TypeVerifier::TypeVerifier(const ReplayPlan& plan, std::span<const TypeModel> mo
     state_->previous.resize(models.size());
     state_->samples.resize(models.size());
     for (const TypeModel& model : models)
-        state_->trials.emplace_back(model);
+        state_->trials.emplace_back(model, plan);
 }
 
 TypeVerifier::~TypeVerifier() = default;
 
+void TypeVerifier::RestorePrimary(const TypeReport& prior)
+{
+    for (Trial& trial : state_->trials)
+        trial.Restore(prior, state_->plan);
+}
+
 void TypeVerifier::Validate(std::string_view file, std::span<const MessageRecord> rows, std::string_view status,
                             std::size_t ruleBit)
 {
+    // Discovery reports primary equivalence alongside the disagreement. An
+    // explicit revalidation refines that parent partition on new assignments.
+    std::map<std::uint32_t, std::vector<std::uint8_t>> representatives;
+    std::map<std::pair<std::uint32_t, std::vector<std::uint8_t>>, std::uint32_t> groups;
     for (Trial& trial : state_->trials)
         if (trial.model.ValidationRule() == ruleBit)
         {
-            const ValidationCheck outcome = External(trial.model, file, rows, status);
+            std::vector<std::uint8_t> decisions;
+            auto& reference = representatives[trial.group];
+            const ValidationCheck outcome =
+                External(trial.model, file, rows, status, trial.external, decisions, reference);
+            if (reference.empty())
+                reference = decisions;
+            if (trial.model.origin)
+            {
+                const auto index = static_cast<std::uint32_t>(&trial - state_->trials.data());
+                const auto entry = groups.try_emplace(std::pair{trial.group, std::move(decisions)}, index);
+                trial.group = entry.first->second;
+            }
             trial.hypothesis.validation.checks.push_back(outcome);
             trial.hypothesis.rules.front().external.push_back(outcome);
         }
@@ -496,7 +712,16 @@ void TypeVerifier::Observe(const MessageRecord& row)
     std::optional<std::size_t> position;
     if (row.validation)
     {
-        state_->dependencies.Observe(row);
+        if (row.restricted)
+        {
+            // The region limits type evidence, while equations crossing its
+            // boundary still need to be checked on the original observations.
+            MessageRecord full = row;
+            full.restricted = false;
+            state_->dependencies.Observe(full);
+        }
+        else
+            state_->dependencies.Observe(row);
         position = state_->random.Capture(row);
     }
     for (std::size_t i = 0; i < trials.size(); ++i)
@@ -521,28 +746,67 @@ void TypeVerifier::Observe(const MessageRecord& row)
     }
 }
 
-std::vector<TypeHypothesis> TypeVerifier::Finish(boundary::SearchSummary& search) &&
+std::vector<TypeHypothesis> TypeVerifier::Finish(boundary::SearchSummary& search, std::vector<RuleAudit>* audits) &&
 {
     std::vector<Trial>& trials = state_->trials;
-    const std::vector<PermutationTest> tests = state_->random.Run(state_->samples, state_->stop);
+    // Post-selection replay retains the original max-statistic family. Dropping
+    // the unselected competitors must never produce a more favorable p-value.
+    const bool replay =
+        std::ranges::all_of(trials, [](const Trial& trial) { return trial.model.calibration.has_value(); });
+    const auto tests = replay ? std::vector<PermutationTest>{} : state_->random.Run(state_->samples, state_->stop);
     std::vector<TypeHypothesis> results;
     std::map<std::uint32_t, std::size_t> groups;
     std::vector<double> merits;
     for (std::size_t i = 0; i < trials.size(); ++i)
     {
         Trial& trial = trials[i];
+        const auto retain = [&](std::string_view disposition)
+        {
+            if (!audits)
+                return;
+            RuleAudit& audit = audits->emplace_back();
+            audit.scopeId = state_->plan.info.id;
+            audit.origin = trial.model.origin;
+            audit.parentHypothesis = trial.model.parentHypothesis;
+            audit.comparisonRun = trial.model.comparisonRun;
+            audit.externalFailures = std::move(trial.external.counts);
+            audit.primaryFailures = std::move(trial.primaryFailures);
+            audit.predictionRules = trial.predictionRules;
+            audit.reducedHits = std::move(trial.reducedHits);
+            for (const auto& category : trial.hypothesis.types)
+                audit.classExamples.push_back(category.examples);
+            for (const auto& column : trial.hypothesis.comparison)
+                audit.columnRoles.push_back(column.inference);
+            audit.purpose = trial.model.purpose;
+            audit.stage = "VALIDATION";
+            audit.disposition = disposition;
+            audit.rule = trial.hypothesis.rules.front();
+            audit.validation = trial.hypothesis.validation;
+            audit.order = trial.hypothesis.order;
+            audit.assignments = trial.hypothesis.assignments;
+            audit.excluded = trial.model.excluded;
+            audit.failures = std::move(trial.failures.counts);
+            audit.phases = std::move(trial.phases);
+            audit.branches = std::move(trial.branches);
+        };
         ++search.verified;
         if (!trial.validMask)
         {
             ++search.rejected;
+            trial.hypothesis.rules.front().reasons.push_back("INCOMPATIBLE_FRAMING");
+            retain("REJECTED");
             if (state_->diagnostics)
                 state_->diagnostics->Record("VALIDATION", "REJECTED", "INCOMPATIBLE_FRAMING",
                                             trial.model.evidence.rule);
             continue;
         }
-        trial.hypothesis.validation.permutation = tests[i];
+        trial.hypothesis.validation.permutation = replay ? *trial.model.calibration : tests[i];
         trial.Finish(state_->plan, state_->diagnostics);
-        if (!Publish(trial, state_->diagnostics, search))
+        const bool publish = Publish(trial, state_->diagnostics, search);
+        retain(Disposition(trial.hypothesis.rules.front()));
+        // Component controls participate in the comparison family and audit,
+        // but cannot turn a rejected requested composite into an identification.
+        if (!publish || trial.model.purpose.starts_with("CONTROL"))
             continue;
         const auto [entry, first] = groups.emplace(trial.group, results.size());
         if (first)

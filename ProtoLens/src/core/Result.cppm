@@ -21,7 +21,9 @@ enum class ErrorDomain : std::uint16_t
     /// Message boundary detection.
     MessageBoundary = 3,
     /// Capture metadata and independent validation inputs.
-    MessageCapture = 4
+    MessageCapture = 4,
+    /// Scoped inference, immutable run files and object references.
+    MessageRun = 5
 };
 
 /// Identity of one error and its unique context layout.

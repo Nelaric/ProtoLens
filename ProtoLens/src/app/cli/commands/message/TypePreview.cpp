@@ -25,6 +25,8 @@ std::string Fraction(std::optional<double> value)
     return value ? std::format("{:.3f}", *value) : "n/a";
 }
 
+} // namespace
+
 std::string Formula(const Dependency& edge)
 {
     std::string output = Describe(edge.output);
@@ -43,6 +45,8 @@ std::string Formula(const Dependency& edge)
     return expression;
 }
 
+namespace
+{
 void Tree(std::ostream& out, const std::vector<Branch>& branches, std::size_t level)
 {
     if (branches.empty())
@@ -144,7 +148,23 @@ void AuditPreview(std::ostream& out, const TypeReport& report)
     if (!report.diagnostics.empty())
     {
         const std::size_t lead = report.hypotheses.empty() ? 1 : report.hypotheses.front().scopeId;
-        AuditScope(out, report.diagnostics.at(lead - 1));
+        const Diagnostics& details = report.diagnostics.at(lead - 1);
+        AuditScope(out, details);
+        if (!details.signals.empty())
+        {
+            std::println(out, "\n  Periodic and checksum evidence");
+            for (const SignalEvidence& signal : details.signals | std::views::take(8))
+            {
+                std::print(out, "    {}  {}  {}  {}/{}", signal.family, signal.method, signal.conclusion,
+                           signal.matched, signal.comparable);
+                if (signal.selector)
+                    std::print(out, "  {}  period {} {}", Describe(*signal.selector), signal.period, signal.axis);
+                if (signal.storage.Size())
+                    std::print(out, "  sample [{}, {})  {}", signal.storage.begin, signal.storage.end,
+                               signal.confirmed ? "excluded at discovery" : "retained");
+                out << '\n';
+            }
+        }
     }
 }
 

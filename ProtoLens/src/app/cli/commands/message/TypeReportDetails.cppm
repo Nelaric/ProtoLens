@@ -93,6 +93,19 @@ public:
     }
 
     /**
+     * @brief Preserve full-width integer values, including Unix times.
+     * @param name Fixed schema key.
+     * @param value Optional unsigned observation.
+     */
+    void Integer(std::string_view name, std::optional<std::uint64_t> value)
+    {
+        if (value)
+            Put(name, *value);
+        else
+            Null(name);
+    }
+
+    /**
      * @brief Encode both edges of a wire interval.
      * @param name Fixed schema key.
      * @param range Half-open interval.
@@ -240,6 +253,13 @@ void RuleTests(Json& object, const analysis::message::type::RuleEvidence& rule);
 void StructuralTests(Json& object, const analysis::message::type::TypeValidation& validation);
 
 /**
+ * @brief Write one simultaneous permutation test with nullable rates.
+ * @param[in,out] object Open JSON member list.
+ * @param test Calibration result for the frozen rule.
+ */
+void Permutations(Json& object, const analysis::message::type::PermutationTest& test);
+
+/**
  * @brief Write within-sequence and temporal statistics.
  * @param[in,out] object Open JSON member list.
  * @param order Segmented runs and returns.
@@ -259,6 +279,27 @@ void Partition(Json& object, const analysis::message::type::TypeHypothesis& hypo
  * @param diagnostics Scope-specific audit trail.
  */
 void Audit(Json& object, const analysis::message::type::Diagnostics& diagnostics);
+
+/**
+ * @brief Write one deterministic field equation.
+ * @param object Open JSON object.
+ * @param edge Scope-local dependency with verification counts.
+ */
+void Equation(Json& object, const analysis::message::type::Dependency& edge);
+
+/**
+ * @brief Show the full field equation with any modulus.
+ * @param edge Observed dependency.
+ * @return Printable equation in the original coordinates.
+ */
+[[nodiscard]] std::string Formula(const analysis::message::type::Dependency& edge);
+
+/**
+ * @brief Write a single independent or excluded observation.
+ * @param object Open JSON object.
+ * @param target Logical measurement definition.
+ */
+void TargetDescription(Json& object, const analysis::message::type::Target& target);
 
 /**
  * @brief Show the scope outcomes and selected decisions.

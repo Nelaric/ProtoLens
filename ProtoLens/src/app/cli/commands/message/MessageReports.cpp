@@ -7,6 +7,13 @@
 module protolens.cli.commands.message.reports;
 
 import std;
+import protolens.analysis.message.validation;
+import protolens.analysis.message.run;
+import protolens.analysis.message.checksum.algorithms;
+import protolens.analysis.message.checksum.coverage;
+import protolens.analysis.message.checksum.report;
+import protolens.analysis.message.periodic.evidence;
+import protolens.analysis.message.periodic.report;
 import protolens.cli.commands.message.evidence;
 import protolens.analysis.message.type.evidence;
 import protolens.analysis.message.record;
@@ -88,12 +95,13 @@ void Questions(Json& object, const std::vector<Question>& questions)
                 });
 }
 
-void Summary(Json& object, const boundary::SearchSummary& search)
+void Summary(Json& object, const boundary::SearchSummary& search, bool bytes = false, bool targeted = false)
 {
-    object.Put("status", search.limits.empty() ? "COMPLETE" : "SEARCH_INCOMPLETE");
+    object.Put("status", targeted ? "NOT_REQUESTED" : search.limits.empty() ? "COMPLETE" : "SEARCH_INCOMPLETE");
     object.Put("tested", search.tested);
+    object.Put("anchored", search.anchored);
     object.Put("shortlisted", search.shortlisted);
-    object.Put("sampled_records", search.sampled);
+    object.Put(bytes ? "sampled_bytes" : "sampled_records", search.sampled);
     object.Put("verified", search.verified);
     object.Put("rejected", search.rejected);
     object.Put("truncated", !search.limits.empty());
@@ -103,6 +111,10 @@ void Summary(Json& object, const boundary::SearchSummary& search)
 void TypeSample(Json& object, const TypeExample& example)
 {
     object.Range("range", example.range);
+    object.Put("record_ordinal", example.ordinal);
+    object.Put("file_id", ObjectId('F', example.file + 1));
+    if (example.parent.Size())
+        object.Range("parent_range", example.parent);
     object.Put("validation", example.validation);
     if (example.fields[0].Size())
         object.Range("field_range", example.fields[0]);
@@ -110,9 +122,10 @@ void TypeSample(Json& object, const TypeExample& example)
                 [](Json& item, const ByteRange& range) { item.Range("range", range); });
     object.Put("hex", example.preview);
     object.Put("assignment", Name(example.state));
+    if (!example.reason.empty())
+        object.Put("reason", example.reason);
     if (example.expected)
     {
-        object.Put("reason", "PREDICTION_MISSED");
         object.Put("expected", *example.expected);
         object.Put("observed", *example.observed);
         if (example.witnessRange.Size())
@@ -133,10 +146,13 @@ void Column(Json& object, const Feature& feature)
     object.Put("entropy", feature.entropy);
 }
 
-void TypeGroup(Json& object, const TypeHypothesis& h, const ScopeInfo& scope)
+void TypeGroup(Json& object, const TypeHypothesis& h, const ScopeInfo& scope, const AnalysisRun* run = nullptr)
 {
     const TypeRule& primary = h.rules.front().rule;
     object.Put("id", h.id);
+    object.Put("hypothesis_id", ObjectId('T', h.id));
+    if (run)
+        agent::References(object, *run, h.id);
     object.Put("scope_id", scope.id);
     object.Put("boundary_hypothesis_id", scope.boundaryId);
     object.Put("boundary_rule_ids", h.rules.front().ruleIds);
@@ -158,6 +174,15 @@ void TypeGroup(Json& object, const TypeHypothesis& h, const ScopeInfo& scope)
                 [&](Json& item, const RuleEvidence& rule)
                 {
                     item.Put("id", ++id);
+                    if (run)
+                    {
+                        const auto& audits = run->report.audits;
+                        const auto found = std::ranges::find_if(
+                            audits, [&](const RuleAudit& audit)
+                            { return audit.hypothesis == h.id && audit.rule.trial == rule.trial; });
+                        if (found != audits.end())
+                            item.Put("rule_id", ObjectId('R', found->id));
+                    }
                     Selector(item, rule.rule);
                     RuleTests(item, rule);
                     item.Put("boundary_rule_ids", rule.ruleIds);
@@ -184,6 +209,7 @@ void TypeGroup(Json& object, const TypeHypothesis& h, const ScopeInfo& scope)
         [&](Json& item, const MessageType& type)
         {
             item.Put("id", type.id);
+            item.Put("class_id", ObjectId('C', type.id));
             item.Put("value", type.value);
             item.Put("display", Value(primary, type.value));
             if (std::holds_alternative<Field>(primary))
@@ -267,6 +293,59 @@ void Example(Json& object, const RelationExample& example)
         object.Range("source_field_range", example.sourceField);
     if (example.targetField.Size())
         object.Range("target_field_range", example.targetField);
+    if (example.id)
+        object.Put("sample_id", ObjectId(example.failure ? 'X' : 'M', example.id));
+    object.Put("file_id", ObjectId('F', example.from.context.file + 1));
+    if (example.from.ordinal)
+        object.Put("source_ordinal", example.from.ordinal);
+    if (example.to.ordinal)
+        object.Put("target_ordinal", example.to.ordinal);
+    if (example.from.parent.Size())
+        object.Range("parent_range", example.from.parent);
+    if (example.from.label)
+        object.Put("source_class", ObjectId('C', example.from.label));
+    if (example.to.label)
+        object.Put("target_class", ObjectId('C', example.to.label));
+    if (example.from.second)
+    {
+        object.Put("source_second_key", *example.from.second);
+        object.Range("source_second_field_range", example.from.secondField);
+    }
+    if (example.to.second)
+    {
+        object.Put("target_second_key", *example.to.second);
+        object.Range("target_second_field_range", example.to.secondField);
+    }
+    if (example.value)
+        object.Put("unique", example.unique);
+    if (!example.competitors.empty())
+        object.List("competitors", example.competitors,
+                    [](Json& item, const Contender& c)
+                    {
+                        item.Put("record_ordinal", c.ordinal);
+                        item.Range("range", c.raw);
+                        item.Put("reason", c.reason);
+                        item.Integer("key_value", c.value);
+                    });
+    const auto context = [&](std::string_view name, const Endpoint& endpoint)
+    {
+        const auto& c = endpoint.context;
+        if (endpoint.ordinal && (c.timestamp || c.session || c.source || c.direction))
+            object.Object(name,
+                          [&](Json& item)
+                          {
+                              if (c.session)
+                                  item.Put("session_id", c.session);
+                              if (c.source)
+                                  item.Put("source_id", c.source);
+                              if (c.direction)
+                                  item.Put("direction_id", c.direction);
+                              if (c.timestamp)
+                                  item.Put("timestamp_ns", *c.timestamp);
+                          });
+    };
+    context("source_context", example.from);
+    context("target_context", example.to);
     if (example.value)
         object.Put("key_hex", std::format("{:02X}", *example.value));
     if (example.other)
@@ -281,6 +360,39 @@ void Example(Json& object, const RelationExample& example)
 void RelationCounts(Json& object, const RelationEvidence& data)
 {
     Evidence(object, data.prediction);
+    if (data.prediction.controls && data.prediction.eligible)
+        object.Put("independent_gain", data.IndependentGain());
+    else
+        object.Null("independent_gain");
+    object.Put("matched_sources",
+               data.unique + data.ambiguous ? data.unique + data.ambiguous : data.prediction.matched);
+    object.Put("matching_edges", data.edgeCount);
+    object.Put("eligible_targets", data.eligibleTargets);
+    object.Put("orphan_targets", data.orphanTargets);
+    object.Put("unknown_targets", data.unknownTargets);
+    object.Put("incomplete_targets", data.incompleteTargets);
+    object.Put("not_applicable", data.notApplicable);
+    object.Put("matches_outside_condition", data.conditionHits);
+    object.Put("controlled_hits", data.controlOnlyHits);
+    object.List("outcomes", data.reasons,
+                [](Json& entry, const auto& p)
+                {
+                    entry.Put("reason", p.first);
+                    entry.Put("count", p.second);
+                });
+    if (data.counter.eligible)
+        object.Object("counter_control", [&](Json& control) { Evidence(control, data.counter); });
+    if (data.scheduled.eligible)
+        object.Object("schedule_control", [&](Json& baseline) { Evidence(baseline, data.scheduled); });
+    if (data.checksumPairs)
+        object.Object("checksum_equality",
+                      [&](Json& descriptive)
+                      {
+                          descriptive.Put("kind", "CHECKSUM_EQUALITY");
+                          descriptive.Put("descriptive_only", true);
+                          descriptive.Put("compared", data.checksumPairs);
+                          descriptive.Put("equal", data.checksumEqual);
+                      });
     object.Put("unique", data.unique);
     object.Put("ambiguous", data.ambiguous);
     object.Put("unmatched", data.unmatched);
@@ -335,6 +447,31 @@ void Link(Json& object, const Relationship& link, const ScopeInfo& scope)
     if (link.parentTypeId)
         object.Put("parent_type_hypothesis_id", link.parentTypeId);
     object.Put("kind", Name(rule.kind));
+    object.Put("periodic", rule.periodic);
+    if (!rule.schedule.counters.empty())
+        object.List("counter_models", rule.schedule.counters,
+                    [](Json& model, const Progression& fit)
+                    {
+                        model.Put("intercept", fit.intercept);
+                        model.Put("step", fit.step);
+                        model.Put("wrap_mask", fit.mask);
+                    });
+    if (rule.periodic)
+        object.Object("schedule",
+                      [&](Json& schedule)
+                      {
+                          schedule.Put("phase_labels", rule.schedule.phases);
+                          if (rule.key)
+                          {
+                              schedule.Put("source_key_modes", rule.schedule.sourceKeys);
+                              schedule.Put("target_key_modes", rule.schedule.targetKeys);
+                          }
+                          schedule.Put("target_period", rule.schedule.period);
+                          schedule.Put("target_phase", rule.schedule.phase);
+                          schedule.Put("period_ns", rule.schedule.nanoseconds);
+                          schedule.Put("epoch_ns", rule.schedule.epoch);
+                          schedule.Put("tolerance_ns", rule.schedule.tolerance);
+                      });
     object.Put("local_evidence", Name(link.localSupport));
     object.Put("evidence", Name(link.support));
     if (rule.window)
@@ -397,7 +534,28 @@ void TypeBudget(Json& item)
     item.Put("profile_sample_limit", 256);
 }
 
-void Context(Json& root, const TypeReport& types, const RelationReport* relations)
+void SignalScopeDetails(Json& item, const SignalScope& scope, bool timed)
+{
+    item.Put("conclusion", scope.conclusion);
+    item.Put("fit", scope.fit);
+    item.Put("confirmation", scope.confirmation);
+    item.Put("validation", scope.validation);
+    if (timed && scope.scopeId)
+    {
+        item.Put("timed_records", scope.timed);
+        item.Put("timestamp_status", scope.timed ? "AVAILABLE" : "UNAVAILABLE");
+    }
+    item.Object("search", [&](Json& search) { Summary(search, scope.search, !scope.scopeId); });
+    item.List("rejections", scope.rejected,
+              [](Json& reason, const auto& entry)
+              {
+                  reason.Put("reason", entry.first);
+                  reason.Put("count", entry.second);
+              });
+}
+
+template <typename TReport>
+void Context(Json& root, const TReport& types, const Findings* relations, const AnalysisRun* run = nullptr)
 {
     const boundary::BoundaryReport& report = types.boundary;
     root.Object("input",
@@ -407,7 +565,24 @@ void Context(Json& root, const TypeReport& types, const RelationReport* relation
                     item.Put("size_bytes", report.sizeBytes);
                 });
     root.Put("status", Name(relations ? relations->status : types.status));
-    root.Put("conclusion", ConclusionCode(types.conclusion));
+    if constexpr (std::same_as<TReport, TypeReport>)
+    {
+        if (relations)
+        {
+            root.Put("type_conclusion", ConclusionCode(types.conclusion));
+            if (relations->targeted)
+                root.Null("conclusion");
+            else
+                root.Put("conclusion", relations->conclusion);
+        }
+        else
+            root.Put("conclusion", ConclusionCode(types.conclusion));
+    }
+    else
+    {
+        root.Put("conclusion", types.conclusion);
+        root.Put("search_status", types.search.limits.empty() ? "COMPLETE" : "SEARCH_INCOMPLETE");
+    }
     root.Put("input_files", types.files);
     root.Put("context_ranges", types.contextRanges);
     root.Object("boundary",
@@ -446,7 +621,34 @@ void Context(Json& root, const TypeReport& types, const RelationReport* relation
     root.Object("search",
                 [&](Json& item)
                 {
-                    Summary(item, relations ? relations->search : types.search);
+                    Summary(item, relations ? relations->search : types.search, false,
+                            relations ? relations->targeted : run && !run->state.source.empty());
+                    if constexpr (!std::same_as<TReport, TypeReport>)
+                    {
+                        item.Put("permutation_trials", MessageBudget::Permutations);
+                        item.Put("control_rows", MessageBudget::ValidationRows);
+                        item.Put("record_limit", MessageBudget::Samples);
+                        if constexpr (std::same_as<TReport, periodic::PeriodicReport>)
+                        {
+                            item.Put("field_limit", periodic::Budget::Fields);
+                            item.Put("max_record_lag", periodic::Budget::Period);
+                            item.Put("lag_limit", periodic::Budget::Lags);
+                            item.Put("lane_limit", periodic::Budget::Lanes);
+                            item.Put("rule_limit", periodic::Budget::Rules);
+                            item.Put("time_limit", periodic::Budget::Time);
+                            item.Put("raw_marker_limit", periodic::Budget::Raw);
+                        }
+                        else
+                        {
+                            item.Put("algorithm_count", checksum::Profiles().size());
+                            item.Put("location_limit", checksum::Budget::Locations);
+                            item.Put("template_limit", checksum::Budget::Templates);
+                            item.Put("rule_limit", checksum::Budget::Rules);
+                            item.Put("output_limit", checksum::Budget::Outputs);
+                            item.Put("byte_work_limit", checksum::Budget::Work);
+                        }
+                        return;
+                    }
                     if (!relations)
                     {
                         TypeBudget(item);
@@ -459,7 +661,7 @@ void Context(Json& root, const TypeReport& types, const RelationReport* relation
                     item.Object("type",
                                 [&](Json& sub)
                                 {
-                                    Summary(sub, types.search);
+                                    Summary(sub, types.search, false, !relations->sourceType.empty());
                                     TypeBudget(sub);
                                 });
                 });
@@ -476,7 +678,13 @@ void Context(Json& root, const TypeReport& types, const RelationReport* relation
                       item.Put("category", scope.category);
                   }
                   if (scope.id <= types.diagnostics.size())
-                      Audit(item, types.diagnostics[scope.id - 1]);
+                  {
+                      if constexpr (std::same_as<TReport, TypeReport>)
+                          Audit(item, types.diagnostics[scope.id - 1]);
+                      else
+                          SignalScopeDetails(item, types.diagnostics[scope.id - 1],
+                                             std::same_as<TReport, periodic::PeriodicReport>);
+                  }
                   if (scope.parentId)
                   {
                       item.Put("parent_scope_id", scope.parentId);
@@ -512,16 +720,89 @@ void Context(Json& root, const TypeReport& types, const RelationReport* relation
                   item.Put("validation_records", scope.validation);
                   item.Put("truncated", scope.limited);
               });
-    if (relations)
-        root.Put("type_status", Name(types.status));
-    root.List(relations ? "type_hypotheses" : "hypotheses", types.hypotheses,
-              [&](Json& item, const TypeHypothesis& h) { TypeGroup(item, h, types.scopes.at(h.scopeId - 1)); });
-    if (relations)
-        root.List("relationships", relations->relationships,
-                  [&](Json& item, const Relationship& link) { Link(item, link, types.scopes.at(link.scopeId - 1)); });
+    if constexpr (std::same_as<TReport, periodic::PeriodicReport>)
+    {
+        if (!types.diagnostics.empty() && !types.diagnostics.back().scopeId)
+            root.Object("raw_bytes", [&](Json& item) { SignalScopeDetails(item, types.diagnostics.back(), false); });
+        root.List("hypotheses", types.hypotheses, signals::Schedule);
+    }
+    else if constexpr (std::same_as<TReport, checksum::ChecksumReport>)
+        root.List("hypotheses", types.hypotheses, signals::Constraint);
+    else
+    {
+        if (relations)
+            root.Put("type_status", Name(types.status));
+        root.List(relations ? "type_hypotheses" : "hypotheses", types.hypotheses,
+                  [&](Json& item, const TypeHypothesis& h)
+                  { TypeGroup(item, h, types.scopes.at(h.scopeId - 1), run); });
+        if (relations && !relations->sourceRun.empty())
+            root.Object("type_reference",
+                        [&](Json& item)
+                        {
+                            item.Put("run_id", relations->sourceRun);
+                            item.Put("object_id", relations->sourceType);
+                            const auto owner = std::ranges::find_if(types.audits, [&](const auto& a)
+                                                                    { return a.scopeId != relations->parentScope; });
+                            if (owner != types.audits.end())
+                            {
+                                const auto& audit = *owner;
+                                if (audit.parentHypothesis)
+                                    item.Put("hypothesis_id", ObjectId('T', audit.parentHypothesis));
+                                item.Put("rule_id", ObjectId('R', audit.origin));
+                                item.Put("scope_id", ObjectId('S', audit.scopeId));
+                            }
+                        });
+        if (relations && relations->parentScope)
+        {
+            const auto outer = std::ranges::find(types.audits, relations->parentScope, &RuleAudit::scopeId);
+            if (outer != types.audits.end())
+                root.Object("parent_type_reference",
+                            [&](Json& ref)
+                            {
+                                if (run)
+                                    ref.Put("run_id", run->state.parent);
+                                ref.Put("rule_id", ObjectId('R', outer->origin));
+                                ref.Put("hypothesis_id", ObjectId('T', outer->parentHypothesis));
+                                ref.Put("scope_id", ObjectId('S', outer->scopeId));
+                            });
+        }
+        if (relations)
+            root.List("relationships", relations->relationships,
+                      [&](Json& item, const Relationship& link)
+                      {
+                          Link(item, link, types.scopes.at(link.scopeId - 1));
+                          if (run)
+                              agent::LinkAudit(item, *run, link);
+                          if (!relations->sourceRun.empty() && link.typeId)
+                          {
+                              item.Object("type_reference",
+                                          [&](Json& ref)
+                                          {
+                                              ref.Put("run_id", relations->sourceRun);
+                                              ref.Put("object_id", relations->sourceType);
+                                              const auto found =
+                                                  std::ranges::find_if(types.audits,
+                                                                       [&](const auto& audit) {
+                                                                           return audit.scopeId == link.scopeId &&
+                                                                                  audit.rule.trial == link.rule.trial;
+                                                                       });
+                                              if (found != types.audits.end())
+                                              {
+                                                  ref.Put("rule_id", ObjectId('R', found->origin));
+                                                  if (found->parentHypothesis)
+                                                      ref.Put("hypothesis_id", ObjectId('T', found->parentHypothesis));
+                                              }
+                                              if (link.rule.source)
+                                                  ref.Put("source_class", ObjectId('C', link.rule.source));
+                                              if (link.rule.target)
+                                                  ref.Put("target_class", ObjectId('C', link.rule.target));
+                                          });
+                          }
+                      });
+    }
 }
 
-void Structured(std::ostream& out, const TypeReport& types, const RelationReport* relations)
+void Structured(std::ostream& out, const TypeReport& types, const Findings* relations)
 {
     Json root(out);
     root.Nested([&](Json& object) { Context(object, types, relations); });
@@ -544,7 +825,7 @@ std::string Gain(const Prediction& prediction)
     return prediction.eligible && prediction.controls ? std::format("{:+.2f}%", 100 * prediction.Gain()) : "-";
 }
 
-void Overview(std::ostream& out, const TypeReport& types, const RelationReport* relations)
+void Overview(std::ostream& out, const TypeReport& types, const Findings* relations)
 {
     const MessageStatus status = relations ? relations->status : types.status;
     std::println(out, "{}  {} bytes  {}", MessageOutput::FileName(types.boundary.name), types.boundary.sizeBytes,
@@ -670,7 +951,7 @@ std::string Label(std::uint32_t value)
 
 // Give each kind one place before filling the remaining rows with
 // alternative rules. Keep the report IDs so JSON lookups stay exact.
-std::vector<const Relationship*> RelationPreview(const RelationReport& report)
+std::vector<const Relationship*> RelationPreview(const Findings& report)
 {
     std::vector<const Relationship*> preview;
     // Compare order and key matches on the same endpoints whenever the
@@ -750,6 +1031,11 @@ void Relations(std::ostream& out, std::span<const Relationship* const> preview)
         std::println(out, "  Discovery   {}  validation {}  gain {}",
                      Trials(link.discovery.prediction.matched, link.discovery.prediction.eligible),
                      Trials(v.prediction.matched, v.prediction.eligible), Gain(v.prediction));
+        if (rule.periodic)
+            std::println(out, "  Schedule background {}  independent gain {:+.2f}%",
+                         Trials(v.scheduled.background, v.scheduled.controls), 100 * v.IndependentGain());
+        if (v.checksumPairs)
+            std::println(out, "  CHECKSUM_EQUALITY  {}  descriptive only", Trials(v.checksumEqual, v.checksumPairs));
         if (link.localSupport != link.support)
             std::println(out, "  Local evidence {}  limited by upstream interpretation", Name(link.localSupport));
         if (rule.key)
@@ -777,7 +1063,92 @@ void Relations(std::ostream& out, std::span<const Relationship* const> preview)
     }
     std::println(out, "\nOrder is relative to this file. Communication direction and timing are unknown.");
 }
+template <typename TReport> void WriteSignals(std::ostream& out, const TReport& report, bool json)
+{
+    if (json)
+    {
+        Json root(out);
+        root.Nested([&](Json& object) { Context(object, report, nullptr); });
+        out << '\n';
+        return;
+    }
+    constexpr bool schedules = std::same_as<TReport, periodic::PeriodicReport>;
+    std::println(out, "{}\nInput                  {} ({} bytes)\nStatus                 {}\nConclusion             {}",
+                 schedules ? "Periodic identifier analysis" : "Checksum analysis",
+                 MessageOutput::FileName(report.boundary.name), report.boundary.sizeBytes, Name(report.status),
+                 report.conclusion);
+    std::println(out, "Search                 {}  {} tested, {} verified",
+                 report.search.limits.empty() ? "COMPLETE" : "SEARCH_INCOMPLETE", report.search.tested,
+                 report.search.verified);
+    if (!report.search.limits.empty())
+        std::println(out, "Limits                 {}", report.search.limits);
+    for (const SignalScope& scope : report.diagnostics)
+    {
+        if (scope.scopeId)
+        {
+            const ScopeInfo& info = report.scopes.at(scope.scopeId - 1);
+            std::println(out, "Scope {}  {}  {}  boundary {}  {} records, {} held out  {} {}", scope.scopeId,
+                         scope.conclusion, info.parentId ? "inner" : "outer", info.boundaryId, info.records,
+                         info.validation, info.dimension, info.category);
+            if constexpr (schedules)
+                std::println(out, "  Time evidence  {}  {} timestamped records",
+                             scope.timed ? "AVAILABLE" : "UNAVAILABLE", scope.timed);
+        }
+        else
+            std::println(out, "Raw bytes  {}  {} held out", scope.conclusion, scope.validation);
+    }
+    if (report.hypotheses.empty())
+    {
+        std::println(out, "\nNo repeatable candidates met the discovery criteria.");
+        return;
+    }
+    const std::size_t limit = schedules ? 12 : 8;
+    std::set<std::size_t> shown;
+    const auto show = [&](const auto& h)
+    {
+        if (shown.size() < limit && shown.insert(h.id).second)
+            signals::Preview(out, h);
+    };
+    // Reserve space for alternative axes and local views in the preview.
+    if constexpr (schedules)
+    {
+        std::set<periodic::Kind> seen;
+        for (const periodic::PeriodicHypothesis& h : report.hypotheses)
+            if (seen.insert(h.rule.kind).second)
+                show(h);
+    }
+    for (const auto& h : report.hypotheses)
+        show(h);
+    if (shown.size() < report.hypotheses.size())
+        std::println(out, "\n{} more hypotheses in --format=json.", report.hypotheses.size() - shown.size());
+}
 } // namespace
+
+void PeriodicReportWriter::Write(std::ostream& out, const periodic::PeriodicReport& report, bool json)
+{
+    WriteSignals(out, report, json);
+}
+
+void ChecksumReportWriter::Write(std::ostream& out, const checksum::ChecksumReport& report, bool json)
+{
+    WriteSignals(out, report, json);
+}
+
+void agent::Full(Json& object, const AnalysisRun& run)
+{
+    Context(object, run.report, nullptr, &run);
+}
+
+void agent::Detail(Json& object, const AnalysisRun& run, std::size_t index)
+{
+    const auto& h = run.report.hypotheses.at(index - 1);
+    TypeGroup(object, h, run.report.scopes.at(h.scopeId - 1), &run);
+}
+
+void agent::DescribeGroup(std::ostream& out, const analysis::message::type::TypeHypothesis& group)
+{
+    TypeDetails(out, group, false);
+}
 
 void TypeReportWriter::Write(std::ostream& out, const TypeReport& report, bool json)
 {
@@ -790,11 +1161,31 @@ void TypeReportWriter::Write(std::ostream& out, const TypeReport& report, bool j
         std::println(out, "\nUse --format=json to inspect all {} type hypotheses.", report.hypotheses.size());
 }
 
-void RelationReportWriter::Write(std::ostream& out, const RelationReport& report, bool json)
+void agent::RelationContext(Json& root, const AnalysisRun& run)
 {
-    if (json)
-        return Structured(out, report.types, &report);
-    Overview(out, report.types, &report);
+    Context(root, run.report, &*run.relations, &run);
+}
+
+void agent::LinkDetail(Json& root, const AnalysisRun& run, const Relationship& link)
+{
+    Link(root, link, run.report.scopes.at(link.scopeId - 1));
+    LinkAudit(root, run, link);
+}
+
+void agent::LinkExample(Json& root, const RelationExample& event)
+{
+    Example(root, event);
+}
+void agent::LinkStats(Json& root, const RelationEvidence& stats)
+{
+    RelationCounts(root, stats);
+}
+
+void PrintRelations(std::ostream& out, const TypeReport& types, const Findings& report)
+{
+    Overview(out, types, &report);
+    if (!report.sourceRun.empty())
+        std::println(out, "Frozen type  {}  {}", report.sourceRun, report.sourceType);
     const std::vector<const Relationship*> preview = RelationPreview(report);
     std::vector<std::size_t> typeIds;
     const auto include = [&](std::size_t id)
@@ -802,19 +1193,30 @@ void RelationReportWriter::Write(std::ostream& out, const RelationReport& report
         if (id && typeIds.size() < 3 && !std::ranges::contains(typeIds, id))
             typeIds.push_back(id);
     };
-    if (!report.types.hypotheses.empty())
+    if (!types.hypotheses.empty())
         include(1);
     for (const Relationship* link : preview | std::views::take(5))
     {
         include(link->parentTypeId);
         include(link->typeId);
     }
-    for (const TypeHypothesis& hypothesis : report.types.hypotheses | std::views::take(3))
+    for (const TypeHypothesis& hypothesis : types.hypotheses | std::views::take(3))
         include(hypothesis.id);
     for (std::size_t id : typeIds)
-        TypeDetails(out, report.types.hypotheses.at(id - 1), true);
+        TypeDetails(out, types.hypotheses.at(id - 1), true);
     Relations(out, preview);
     if (report.relationships.size() > 5)
         std::println(out, "Use --format=json to inspect all {} relationships.", report.relationships.size());
+}
+
+void agent::RelationTable(std::ostream& out, const AnalysisRun& run)
+{
+    PrintRelations(out, run.report, *run.relations);
+}
+void RelationReportWriter::Write(std::ostream& out, const RelationReport& report, bool json)
+{
+    if (json)
+        return Structured(out, report.types, &report);
+    PrintRelations(out, report.types, report);
 }
 } // namespace protolens::cli

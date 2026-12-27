@@ -7,6 +7,8 @@
 export module protolens.analysis.message.type.series;
 
 import std;
+import protolens.analysis.message.record;
+import protolens.analysis.message.type.report;
 export import protolens.analysis.message.type.fields;
 
 /// Intermediate observations owned only for the duration of discovery.
@@ -30,9 +32,9 @@ struct FieldSeries
 /// Role findings and columns share the exact same sample coordinates.
 struct FieldInventory
 {
-    std::vector<FieldSeries> series;         ///< Dependency inputs.
-    std::vector<Mark> marks;                 ///< Penalty footprints.
-    std::array<std::uint8_t, 128> varying{}; ///< Changing bits.
+    std::vector<FieldSeries> series;                 ///< Dependency inputs.
+    std::vector<Mark> marks;                         ///< Penalty footprints.
+    std::array<std::uint8_t, SourceCount> varying{}; ///< Changing bits.
 };
 
 /**

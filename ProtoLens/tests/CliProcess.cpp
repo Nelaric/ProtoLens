@@ -41,7 +41,7 @@ public:
         }
 
         const protolens::tests::ProcessResult version = runner.Run(std::array{"--version"});
-        if (version.code != 0 || !version.err.empty() || !version.out.contains("ProtoLens v0.3.0"))
+        if (version.code != 0 || !version.err.empty() || !version.out.contains("ProtoLens v0.3.1"))
         {
             std::print(std::cerr, "Invalid version, exit {}\nstdout=[{}]\nstderr=[{}]\n", version.code, version.out,
                        version.err);

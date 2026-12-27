@@ -36,7 +36,7 @@ std::optional<std::size_t> Randomizations::Capture(const MessageRecord& row)
     const std::size_t index = bucket_ * width + position;
     if (strata_.size() <= index)
         strata_.resize(index + 1);
-    strata_[index] = {segment_, block, row.context.source};
+    strata_[index] = {segment_, block, row.context.source, row.phase.value_or(0)};
     return index;
 }
 

@@ -28,7 +28,18 @@ struct ReplayPlan
     std::vector<ByteRange> parents;                     ///< Selected root samples.
     const CaptureContext* capture = nullptr;            ///< Borrowed metadata.
     std::uint32_t file = 0;                             ///< Independent file ID.
-    std::size_t ruleBit = 0;                            ///< External rule index.
+    /// Previously checked external inputs kept in the report.
+    std::uint32_t priorFiles = 0;
+    /// Explicit period in records. Zero disables phase analysis.
+    std::uint32_t phaseControl = 0;
+    /// User-selected logical coordinates.
+    std::shared_ptr<const FieldWindow> window;
+    std::size_t ruleBit = 0; ///< External rule index.
+    /**
+     * @brief Complete parent with a known empty payload, invalid inner layout or
+     * an unobserved sample.
+     */
+    std::function<void(const MessageRecord&, std::string_view)> parentGap;
 
     /**
      * @brief Enumerate logical views without multiplying equal raw cuts.

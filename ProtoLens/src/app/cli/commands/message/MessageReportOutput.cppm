@@ -20,7 +20,9 @@ enum class MessageFormat
 {
     Automatic, ///< Based on destination.
     Text,      ///< Console preview.
-    Json       ///< Structured evidence.
+    Json,      ///< Structured evidence.
+    Agent,     ///< Agent summary JSON.
+    Lines      ///< Event JSON Lines.
 };
 
 /// Options local to a single invocation of a message analysis.
@@ -29,6 +31,7 @@ struct AnalysisOptions
     std::filesystem::path input;  ///< Binary stream file.
     std::filesystem::path output; ///< Empty or dash for stdout.
     int maxPeriod = 4096;         ///< Inclusive byte bound.
+    bool explicitPeriod = false;  ///< User-supplied limit.
     /// Prefer JSON for file destinations and text for standard output.
     MessageFormat format = MessageFormat::Automatic;
 
@@ -41,7 +44,8 @@ struct AnalysisOptions
     {
         fields.Input("input", &AnalysisOptions::input);
         fields.Output(&AnalysisOptions::output);
-        fields.Integer(Option("max-period"), &AnalysisOptions::maxPeriod, {.minimum = 2, .maximum = 65536});
+        fields.Integer(Option("max-period"), &AnalysisOptions::maxPeriod, {.minimum = 2, .maximum = 65536},
+                       &AnalysisOptions::explicitPeriod);
         fields.template Choice<MessageFormat>(
             Option("format"), &AnalysisOptions::format,
             {{"auto", MessageFormat::Automatic}, {"text", MessageFormat::Text}, {"json", MessageFormat::Json}});
@@ -57,7 +61,7 @@ struct AnalysisOptions
     }
 
     /**
-     * @brief Apply the same automatic format to all three commands.
+     * @brief Apply the same automatic format to all message commands.
      * @return True for explicit JSON or automatic file output.
      */
     [[nodiscard]] bool Json() const
@@ -66,7 +70,7 @@ struct AnalysisOptions
     }
 };
 
-/// Extra inputs apply only to commands that classify messages.
+/// Extra inputs supply capture labels and independent verification.
 struct InferenceOptions : AnalysisOptions
 {
     std::vector<std::filesystem::path> validate; ///< Additional files.
@@ -96,7 +100,9 @@ enum class MessageOperation : std::uint32_t
 {
     Boundary, ///< Infer boundaries.
     Type,     ///< Classify messages.
-    Relation  ///< Relate messages.
+    Relation, ///< Relate messages.
+    Periodic, ///< Detect schedules.
+    Checksum  ///< Test integrity fields.
 };
 
 /// Retain the requested command while forwarding a known input error.

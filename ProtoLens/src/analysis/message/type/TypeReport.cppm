@@ -129,12 +129,32 @@ struct CandidateDecision
     std::vector<Ablation> ablations;       ///< Paired removals.
 };
 
+/// Cross-checks retain the frozen decision even when validation fails.
+struct SignalEvidence
+{
+    std::size_t scopeTrial = 0;              ///< Detector-local reference.
+    std::string family;                      ///< PERIODIC or CHECKSUM.
+    std::string method;                      ///< Role or algorithm.
+    std::string conclusion;                  ///< Post-validation status.
+    std::optional<TypeRule> selector;        ///< Periodic expression.
+    std::optional<std::uint64_t> identifier; ///< Optional event.
+    std::uint64_t period = 0;                ///< In the named units.
+    std::string axis;                        ///< Clock or ordinal.
+    ByteRange storage{};                     ///< Illustrative raw span.
+    std::uint64_t comparable = 0;            ///< Hold-out checks.
+    std::uint64_t matched = 0;               ///< Hold-out hits.
+    Support support = Support::Weak;         ///< Capped evidence.
+    bool confirmed = false;                  ///< Confirmed in discovery.
+    std::vector<std::string> reasons;        ///< Ambiguity or rivals.
+};
+
 /// Roles and derivations belong to a scope, even with no winning model.
 struct Diagnostics
 {
     std::size_t scopeId = 0;                              ///< Logical scope.
     Conclusion conclusion = Conclusion::InsufficientData; ///< Local decision.
     std::vector<RoleEvidence> roles;                      ///< Alternative roles.
+    std::vector<SignalEvidence> signals;                  ///< Frozen signal results.
     std::vector<Dependency> dependencies;                 ///< Discovery equations.
     std::vector<CandidateDecision> decisions;             ///< Bounded ledger.
     std::vector<std::string> limits;                      ///< Unfinished work.
@@ -153,7 +173,9 @@ struct Diagnostics
 };
 
 /// Logical input positions used by a measurement or selector.
-using Sources = std::bitset<128>;
+inline constexpr std::size_t SourceCount = 256;
+/// Original views and an additional sparse observation window.
+using Sources = std::bitset<SourceCount>;
 
 /// Record length is independent of every physical byte until derived.
 inline constexpr std::size_t SizeSource = 127;
@@ -219,13 +241,15 @@ enum class Assignment
 /// Selector outcome including the physical evidence it used.
 struct Selection
 {
-    Assignment state = Assignment::Unclassified; ///< Decision.
-    std::uint64_t value = 0;                     ///< Packed or scalar key.
-    std::uint64_t rules = 0;                     ///< Applicable layouts.
-    std::array<ByteRange, 3> spans{};            ///< Occupied wire ranges.
-    std::uint32_t width = 0;                     ///< First scalar width.
-    Sources inputs;                              ///< Logical source bytes.
-    std::array<std::uint32_t, 3> parts{};        ///< Individual codes.
+    Assignment state = Assignment::Unclassified;    ///< Decision.
+    std::uint64_t value = 0;                        ///< Packed or scalar key.
+    std::uint64_t rules = 0;                        ///< Applicable layouts.
+    std::array<ByteRange, 3> spans{};               ///< Occupied wire ranges.
+    std::uint32_t width = 0;                        ///< First scalar width.
+    Sources inputs;                                 ///< Logical source bytes.
+    std::array<std::uint32_t, 3> parts{};           ///< Individual codes.
+    FieldState failure = FieldState::Known;         ///< Failed scalar read.
+    std::array<std::optional<Field>, 3> operands{}; ///< Resolved field anchors.
 
     /**
      * @brief Prevent any selected byte from predicting itself.
@@ -289,6 +313,20 @@ struct TypeExample
     ByteRange witnessRange{};              ///< Tested column.
     std::optional<std::uint64_t> expected; ///< Frozen prediction.
     std::optional<std::uint64_t> observed; ///< Actual value.
+    /// Original one-based sequence position.
+    std::uint64_t ordinal = 0;
+    /// Primary or validation input index.
+    std::uint32_t file = 0;
+    /// Immediate enclosing message.
+    ByteRange parent{};
+    /// Independent failed prediction, if any.
+    std::optional<Target> target;
+    /// Assigned class, zero if unknown.
+    std::uint32_t label = 0;
+    /// Component values in evaluation order.
+    std::array<std::uint32_t, 3> parts{};
+    std::string reason;                             ///< Specific failure kind.
+    std::array<std::optional<Field>, 3> operands{}; ///< Per-record operands.
 };
 
 /// An aligned column's modal bits and variation inside a type.
@@ -375,6 +413,95 @@ struct TypeHypothesis
     bool implicit = false;                      ///< No explicit code.
 };
 
+/// A discovery column deliberately withheld from independent validation.
+struct TargetExclusion
+{
+    /// Original logical position and dimension.
+    Target target;
+    /// Overlap, dependency or another failed independence check.
+    std::string reason;
+    /// Scope-local dependency IDs.
+    std::vector<std::size_t> path;
+};
+
+/**
+ * @brief Streaming count and bounded witnesses for one rule, captured before
+ * merging.
+ */
+struct Failures
+{
+    std::map<std::string, std::uint64_t> reasons; ///< All events by category.
+    /// Distinct affected records.
+    std::uint64_t records = 0;
+    /// Representative counterexamples.
+    std::vector<TypeExample> examples;
+};
+
+/// Conditional comparison of a pair against its major field alone.
+struct SubtypeContribution
+{
+    std::map<std::uint32_t, std::uint64_t> support; ///< Per-minor holdout rows.
+    std::uint64_t records = 0;                      ///< Unique paired rows.
+    Prediction comparison;                          ///< Same targets and rows.
+
+    /**
+     * @brief Describe branch support without changing global significance.
+     * @return Descriptive evidence, insufficient support or a constant.
+     */
+    [[nodiscard]] std::string_view Status() const noexcept
+    {
+        if (support.size() < 2)
+            return "CONSTANT";
+        if (records < 16 || !comparison.controls ||
+            std::ranges::count_if(support, [](const auto& entry) { return entry.second >= 4; }) < 2)
+            return "INSUFFICIENT_DATA";
+        return comparison.Gain() > 0.02 ? "CONTRIBUTION_OBSERVED" : "NO_INCREMENTAL_GAIN";
+    }
+};
+
+/**
+ * @brief A frozen rule's full decision. A rejected rule can have no
+ * published partition.
+ */
+struct RuleAudit
+{
+    std::size_t id = 0;      ///< Run-local rule identity.
+    std::size_t scopeId = 0; ///< Source scope.
+    /// Published partition, if any.
+    std::size_t hypothesis = 0;
+    /// Parent run's rule, if frozen.
+    std::size_t origin = 0;
+    /// Original partition before an external split.
+    std::size_t parentHypothesis = 0;
+    /// Initial max-statistic family across a replay chain.
+    std::string comparisonRun;
+    Failures primaryFailures;                            ///< Primary sample only.
+    std::vector<std::vector<TypeExample>> classExamples; ///< Per-rule class samples.
+    std::vector<std::string> columnRoles;                ///< Per-rule comparison.
+    std::uint64_t predictionRules = 0;                   ///< Common target mask.
+    std::vector<double> reducedHits;                     ///< Raw ablation hits.
+    /// Accumulated independent captures, kept on subsequent replays.
+    Failures externalFailures;
+    /// Discovered, requested or control.
+    std::string purpose;
+    /// Accepted, rejected, inconclusive or not evaluated.
+    std::string disposition;
+    std::string stage; ///< Last completed stage.
+    /// Independent selector-level evidence.
+    RuleEvidence rule;
+    /// Rule-specific measurements.
+    TypeValidation validation;
+    Recurrence order;                           ///< Temporal behavior.
+    std::array<std::uint64_t, 7> assignments{}; ///< All assignment states.
+    std::vector<TargetExclusion> excluded;      ///< Independence audit.
+    /// Failed assignments and predictions.
+    Failures failures;
+    /// Independent contribution of the minor value under each major code.
+    std::map<std::uint32_t, SubtypeContribution> branches;
+    /// Per-phase residual measurements, when requested.
+    std::vector<Prediction> phases;
+};
+
 /// Owned analysis output independent of every input and task buffer.
 struct TypeReport
 {
@@ -384,8 +511,10 @@ struct TypeReport
     std::vector<ScopeInfo> scopes;                          ///< Parentage and hold-outs.
     std::vector<TypeHypothesis> hypotheses;                 ///< Ranked by scope.
     Conclusion conclusion = Conclusion::InsufficientData;   ///< Global finding.
-    std::vector<Diagnostics> diagnostics;                   ///< Per-scope evidence.
-    std::vector<std::string> files;                         ///< Ordered input names.
-    std::vector<std::uint64_t> contextRanges;               ///< Metadata line counts.
+    /// Pre-merge validation records and explicit rejections.
+    std::vector<RuleAudit> audits;
+    std::vector<Diagnostics> diagnostics;     ///< Per-scope evidence.
+    std::vector<std::string> files;           ///< Ordered input names.
+    std::vector<std::uint64_t> contextRanges; ///< Metadata line counts.
 };
 } // namespace protolens::analysis::message::type

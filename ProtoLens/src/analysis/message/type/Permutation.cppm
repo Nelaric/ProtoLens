@@ -61,6 +61,8 @@ private:
         std::uint64_t segment; ///< Sequence ID.
         std::uint64_t block;   ///< Original local block.
         std::uint32_t source;  ///< Source identifier.
+        /// Explicit ordinal stratum for conditional verification.
+        std::uint64_t phase;
 
         /// Compare all stratification dimensions.
         auto operator<=>(const Stratum&) const = default;

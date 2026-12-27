@@ -15,9 +15,25 @@ namespace protolens::analysis::message::type
 {
 std::string_view RoleCode(Role role) noexcept
 {
-    constexpr std::array codes{"COUNTER",       "SEQUENCE",           "TIMESTAMP",       "LENGTH",
-                               "CHECKSUM",      "SESSION_ID",         "ENDPOINT_ID",     "HIGH_ENTROPY",
-                               "DERIVED_FIELD", "COUNTER_PROJECTION", "ORDER_CORRELATED"};
+    constexpr std::array codes{"COUNTER",
+                               "SEQUENCE",
+                               "TIMESTAMP",
+                               "LENGTH",
+                               "CHECKSUM",
+                               "SESSION_ID",
+                               "ENDPOINT_ID",
+                               "HIGH_ENTROPY",
+                               "DERIVED_FIELD",
+                               "COUNTER_PROJECTION",
+                               "ORDER_CORRELATED",
+                               "CHECKSUM_SUSPECTED",
+                               "CHECKSUM_CONSTRAINT",
+                               "CHECKSUM_CONFIRMED",
+                               "PERIODIC_IDENTIFIER",
+                               "PERIODIC_PROJECTION",
+                               "SLOT_ID",
+                               "INTERLEAVED_IDENTIFIER",
+                               "FRAMING_PHASE"};
     return codes[std::to_underlying(role)];
 }
 
@@ -99,9 +115,11 @@ Assignment Failure(FieldState state)
 
 bool Append(Selection& result, const MessageRecord& row, Field field, std::size_t index)
 {
+    result.operands[index] = field;
     const Reading reading = row.Read(field);
     if (!reading)
     {
+        result.failure = reading.state;
         result.state = Failure(reading.state);
         return false;
     }
@@ -140,6 +158,7 @@ Selection Bytes(const MessageRecord& row, Field start, std::size_t width)
         result.inputs |= Inputs(row, reading);
         result.value = (result.value << 8) | reading.value;
     }
+    result.operands[0] = Field{start.anchor, start.offset - static_cast<int>(width)};
     result.width = static_cast<std::uint32_t>(width);
     return result;
 }
@@ -284,6 +303,7 @@ Selection Select(const TypeRule& rule, const MessageRecord& row)
             result.inputs |= Inputs(row, end);
             result.rules &= end.rules;
             result.spans[1] = end.raw;
+            result.operands[1] = delimiter;
         }
         else
             result.inputs.set(SizeSource);

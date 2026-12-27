@@ -22,6 +22,12 @@ double Prediction::Gain() const noexcept
     return eligible && controls ? Rate(matched, eligible) - Rate(background, controls) : 0.0;
 }
 
+bool FieldWindow::Contains(std::uint64_t index) const noexcept
+{
+    return ranges.empty() ||
+           std::ranges::any_of(ranges, [index](ByteRange part) { return index >= part.begin && index < part.end; });
+}
+
 const Symbol* MessageRecord::At(std::uint64_t offset) const noexcept
 {
     if (offset >= length)
@@ -32,7 +38,10 @@ const Symbol* MessageRecord::At(std::uint64_t offset) const noexcept
     if (remaining <= MessageBudget::Tail)
         return &symbols[symbols.size() - remaining];
     const std::uint64_t extra = offset - MessageBudget::Prefix;
-    return extra < interior.size() ? &interior[extra] : nullptr;
+    if (extra < interior.size())
+        return &interior[extra];
+    const auto part = std::ranges::lower_bound(projected, offset, {}, &ProjectedSymbol::index);
+    return part == projected.end() || part->index != offset || !part->symbol.width ? nullptr : &part->symbol;
 }
 
 Reading MessageRecord::Read(Field field) const noexcept
@@ -69,6 +78,8 @@ Reading MessageRecord::Read(Field field) const noexcept
     }
     else
         pos += field.offset;
+    if (restricted && !window->Contains(pos))
+        return {FieldState::Excluded};
     if (pos >= length)
         return {};
 
@@ -79,9 +90,11 @@ Reading MessageRecord::Read(Field field) const noexcept
     ByteRange range{};
     for (std::uint32_t i = 0; i < limit; ++i)
     {
+        if (restricted && !window->Contains(pos + i))
+            return {FieldState::Excluded};
         const Symbol* symbol = At(pos + i);
         if (!symbol)
-            return {};
+            return {pos + i >= length ? FieldState::Missing : FieldState::Unavailable};
         if (!symbol->known)
             return {FieldState::Unknown};
         valid &= symbol->rules;
@@ -94,6 +107,11 @@ Reading MessageRecord::Read(Field field) const noexcept
         if (variable && !(std::to_integer<unsigned>(bytes[i]) & 128))
             break;
     }
+    for (const ByteRange check : checksums)
+    {
+        if (check.begin != check.end && range.begin < check.end && check.begin < range.end)
+            return {FieldState::Structural};
+    }
     const DecodedField result = variable ? VarIntField{0}.Decode(bytes, length - pos)
                                          : FixedIntegerField{0, encoding}.Decode(bytes, length - pos);
     if (result.status != RecordStatus::Complete)
@@ -104,7 +122,21 @@ Reading MessageRecord::Read(Field field) const noexcept
 
 std::string MessageRecord::Preview() const
 {
-    return boundary::WireBytes::Hex(std::span(wire).first(std::min<std::size_t>(wire.size(), 32)));
+    if (!restricted)
+        return boundary::WireBytes::Hex(std::span(wire).first(std::min<std::size_t>(wire.size(), 32)));
+    // Excluded header or trailer bytes must not reappear in sample previews.
+    if (window->ranges.size() != 1)
+        return {};
+    const auto range = window->ranges.front();
+    std::vector<std::byte> bytes;
+    for (std::uint64_t pos = range.begin; pos < std::min(range.end, length) && bytes.size() < 32; ++pos)
+    {
+        const auto* symbol = At(pos);
+        if (!symbol || !symbol->known)
+            break;
+        bytes.push_back(symbol->value);
+    }
+    return boundary::WireBytes::Hex(bytes);
 }
 
 bool ValidUtf8(std::string_view text) noexcept
@@ -146,8 +178,16 @@ std::vector<Field> FieldPositions(std::span<const MessageRecord> records)
         field |= row.fieldEnd != 0;
         payload |= row.payloadStart.has_value();
     }
-    for (int i = 0; i < 32 && static_cast<unsigned>(i) < maximum; ++i)
-        positions.push_back({Anchor::RecordStart, i});
+    const FieldWindow* window = records.empty() ? nullptr : records.front().window.get();
+    const bool restricted = window && records.front().restricted;
+    if (window)
+        for (const Field& fieldPosition : window->starts)
+            if (fieldPosition.anchor != Anchor::RecordStart || static_cast<unsigned>(fieldPosition.offset) < maximum)
+                positions.push_back(fieldPosition);
+    if (!restricted)
+        for (int i = 0; i < 32 && static_cast<unsigned>(i) < maximum; ++i)
+            if (!window || !std::ranges::contains(positions, Field{Anchor::RecordStart, i}))
+                positions.push_back({Anchor::RecordStart, i});
     for (int i = 0; i < 16 && static_cast<unsigned>(i) < maximum; ++i)
     {
         if (field)

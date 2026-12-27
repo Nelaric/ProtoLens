@@ -17,6 +17,7 @@ import protolens.analysis.message.replay;
 import protolens.analysis.message.relation.repeats;
 import protolens.analysis.message.type;
 import protolens.analysis.message.type.report;
+import protolens.analysis.message.type.selector;
 
 namespace
 {
@@ -156,9 +157,22 @@ private:
                                         {EscapeMode::Doubled, std::byte{125}, {}},
                                         0,
                                         Pattern({13, 10})}};
+        const auto ranges = type::Regions("65538:65543", {}).value();
+        const auto field = type::ParseSelector("payload+65535:u16be").value();
+        plan.window = std::make_shared<const FieldWindow>(type::ProjectFields(ranges, &field).value());
         const auto tail = [&](const MessageRecord& row, const MessageRecord*)
         {
             Check(row.length == length + 6 && !row.opaque && row.overhead == 2);
+            const auto requested = type::Select(field, row);
+            Check(requested.state == type::Assignment::Assigned && requested.value == 0x7d41);
+            Check(requested.spans[0].begin == 65539 && requested.spans[0].end == 65542);
+            const auto direct = row.Read({Anchor::RecordStart, 65539, Encoding::UInt16BE});
+            Check(direct && direct.value == requested.value && type::Inputs(row, direct) == requested.inputs);
+            MessageRecord filtered = row;
+            filtered.restricted = true;
+            Check(filtered.Read({Anchor::RecordEnd, -5}).state == FieldState::Excluded);
+            Check(type::Select(field, filtered).value == 0x7d41);
+            Check(filtered.Read({Anchor::RecordStart, 65542, Encoding::UInt16BE}).state == FieldState::Excluded);
             const Reading pair = row.Read({Anchor::RecordEnd, -5});
             Check(pair && pair.value == 125 && pair.raw.Size() == 2 && pair.raw.end == input.Size() - 4);
             Check(row.Read({Anchor::RecordEnd, -1}).state == FieldState::Structural);
@@ -176,6 +190,8 @@ private:
         group.region.lengths.total = file.Size();
         group.region.lengths.count = 4;
         plan.rules = {FixedLengthRule{width}};
+        plan.window = std::make_shared<const FieldWindow>(
+            type::ProjectFields(type::Regions("2498:2504", {}).value(), nullptr).value());
         plan.info.validationStart = 3 * width;
         relation::RepeatIndex index(file, {});
         std::vector<std::uint64_t> ids;
@@ -183,6 +199,9 @@ private:
         {
             MessageRecord copy = row;
             Check(index.Identify(copy).has_value() && copy.wire.size() == 32);
+            const auto inside = row.Read({Anchor::RecordStart, 2500});
+            Check(inside && inside.value == (row.ordinal == 2 ? 66u : 65u));
+            Check(inside.raw.begin == row.raw.begin + 2500);
             ids.push_back(copy.bodyId);
             return true;
         };

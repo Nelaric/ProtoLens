@@ -16,7 +16,7 @@
 
 拿到一组没有格式说明的二进制报文，怎样判断消息从哪里开始、在哪里结束？哪些字节记录了长度，哪些可能表示消息类型？ProtoLens 的目标是让 AI 对照多条报文提出假设，标出支持或反驳每种假设的字节，帮助分析者选择下一条值得采集的样本。
 
-**项目状态**　ProtoLens 尚未发布。命令行可以从原始二进制流推断报文边界、类型和报文间的关联，也能分析嵌套的子消息。AI 辅助分析仍在开发中。
+**项目状态**　ProtoLens 尚未发布。命令行可以从原始二进制流推断报文边界、类型和报文间的关联，也能检测周期性标识符、校验和及嵌套子消息。AI 辅助分析仍在开发中。
 
 ## 如何判断长度字段占几个字节？
 
@@ -58,11 +58,13 @@ mcpp test
 mcpp run -q -- --help
 mcpp run -q -- --version
 mcpp run -q -- help message boundary
+mcpp run -q -- help message periodic
+mcpp run -q -- help message checksum
 mcpp run -q -- help message type
 mcpp run -q -- help message relation
 ```
 
-无参数、`help`、`-h` 和 `--help` 均显示帮助。`version`、`-V` 和 `--version` 均输出 `ProtoLens v0.3.0`。
+无参数、`help`、`-h` 和 `--help` 均显示帮助。`version`、`-V` 和 `--version` 均输出 `ProtoLens v0.3.1`。
 
 全局选项 `-j N` 或 `--threads N` 设置所有任务共享的工作线程总数。也可写成 `-j8` 或 `--threads=8`。每次调用只能指定一次，取值为正整数。默认将逻辑处理器数乘以 0.9 后向下取整，至少使用 1 个工作线程。例如，32 个逻辑处理器默认使用 28 个工作线程。
 
@@ -136,9 +138,23 @@ JSON 的 `hypotheses[].nested_structures` 通过 `parent_rule_id` 关联到当�
 
 候选发现对不足 512 字节的输入使用整个样本，更长的输入使用约前四分之三，最多 1 MiB。用来提名规则的字节不重复计入该规则的独立验证。模式搜索宽度为 1 到 8 字节。每层最多选择 3 组父假设，最多向下分析 2 层子消息，采集和重放父消息受数量及字节预算约束。查看 `search` 中各方法的 `truncated`、`limits` 以及 `discovery.patterns.truncated` 可以了解哪些搜索受到限制。
 
+### 检测周期性标识符和校验和
+
+在工程目录 `ProtoLens/` 直接运行检测。只有按实际时间分析时才需要 `--context` 中的 `timestamp_ns`。
+
+```sh
+mcpp run -q -- message periodic stream.bin
+mcpp run -q -- message periodic stream.bin --context capture.jsonl -o periods.json
+mcpp run -q -- message checksum stream.bin
+mcpp run -q -- message checksum stream.bin --validate second.bin --format=json
+```
+
+- [周期检测](Docs/Modules/Message/README.zh-CN.md#周期性标识符检测) 分别验证原始字节标记、记录顺序和时间间隔。`A B A C` 循环的整体周期为 4，A 的出现周期为 2。计数器的掩码也能产生稳定周期，`PERIOD_IDENTIFIED` 只确认规律。
+- [校验和检测](Docs/Modules/Message/README.zh-CN.md#校验和检测) 复算 33 种固定配置，报告存储位置、字节序、覆盖范围、歧义和反例。整段异或为零时，多个字节都可能从其余字节推得。`CONSTRAINT_IDENTIFIED` 保留这种位置不确定性。
+
 ### 推断报文类型和关联
 
-三个 `message` 子命令都直接读取原始二进制文件。运行 `type` 会自动推断边界，运行 `relation` 还会在同一次调用中建立候选类型。无需保存或传入前一步的报告。
+五个 `message` 子命令都直接读取原始二进制文件。运行 `type` 会自动推断边界并检查周期和校验和，运行 `relation` 还会在同一次调用中建立候选类型。无需保存或传入前一步的报告。
 
 ```sh
 mcpp run -q -- message type stream.bin
@@ -148,9 +164,38 @@ mcpp run -q -- message type stream.bin --validate second.bin --context capture.j
 mcpp run -q -- message relation stream.bin -o relations.json
 ```
 
-两个命令共用 `boundary` 的 `--max-period`、`--format` 和 `-o` 约定。`--max-period` 只影响定长边界搜索。可重复使用 `--validate` 用其他文件复核主文件冻结的类型规则，用 `--context` 提供会话、来源和子区域。默认不写文件。报告可能包含原始报文、采集标签、类型值和关联键，分享前请检查内容。
+四项后续分析共用 `boundary` 的 `--max-period`、`--format` 和 `-o` 约定。`--max-period` 以字节为单位，控制定长边界和原始标记搜索。可重复使用 `--validate` 用其他文件复核主文件冻结的规则，用 `--context` 提供会话、来源和子区域。默认不写文件。报告可能包含原始报文、采集标签、类型值和关联键，分享前请检查内容。
 
 先看 `conclusion` 和 `search.status`。类型分析可以明确返回 `NO_TYPE_EVIDENCE`。搜索受限时，`SEARCH_INCOMPLETE` 与当前证据结论并列。查看 [类型判别和验证说明](Docs/Modules/Message/README.zh-CN.md#类型判别)，可以追踪字段依赖、层级分组、结构差异、置换检验、类型转换和候选淘汰原因。
+
+#### Agent 如何复验一条类型假设
+
+先保存一次分析，读取精简 JSON 中的分组和规则编号。下面的 `T001` 和 `R001` 是示例，实际使用时请从当前快照取值。
+
+```sh
+mcpp run -q -- message type stream.bin --format=agent --save-run first.plrun
+mcpp run -q -- message type --from-run first.plrun --evidence T001 --format=agent
+mcpp run -q -- message type --from-run first.plrun --counterexamples R001 --format=agent
+mcpp run -q -- message type stream.bin --from-run first.plrun --selector "10:u8,15:u8" --format=agent
+mcpp run -q -- message type stream.bin --from-run first.plrun --region "28:end" --format=agent
+mcpp run -q -- message type stream.bin --from-run first.plrun --verify T001 --validate second.bin --save-run next.plrun --format=agent
+mcpp run -q -- message relation stream.bin --from-run next.plrun --type-hypothesis T001 --format=json
+```
+
+`--selector` 直接评估指定字段。`--verify` 使用指定快照的冻结规则和原始统计校正。查询详情可以离线执行，复验则需要提供主文件并核对内容。快照可能包含原始样例和会话信息。更多说明见[Agent 多轮类型分析](Docs/Modules/Message/README.zh-CN.md#agent-多轮类型分析)。
+
+#### Agent 如何追踪和复验关联
+
+```sh
+mcpp run -q -- message relation stream.bin --save-run links.plrun --format=agent
+mcpp run -q -- message relation --from-run links.plrun --evidence L001 --format=agent
+mcpp run -q -- message relation --from-run links.plrun --conflicts L001 --format=agent
+mcpp run -q -- message relation stream.bin --from-run links.plrun --trace L001 --record F001:S001:105 --format=agent
+mcpp run -q -- message relation stream.bin --from-run links.plrun --verify L001 --validate second.bin --save-run checked.plrun --format=agent
+mcpp run -q -- message relation --from-run checked.plrun --graph --format=json
+```
+
+用当前快照中的关系和记录编号替换示例编号。分别查看关联结论 `relation_conclusion`、类型结论 `type_conclusion` 和搜索状态 `search_status`。可以通过 `--kind`、`--source-key`、`--target-key` 和 `--window` 定向验证，使用 `--compare` 比较具体配对。详见[Agent 多轮关联分析](Docs/Modules/Message/README.zh-CN.md#agent-多轮关联分析)。
 
 #### 为什么相邻报文不一定配对
 

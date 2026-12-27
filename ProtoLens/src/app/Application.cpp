@@ -11,6 +11,7 @@ module protolens.application;
 
 import std;
 import protolens.analysis.message.capture;
+import protolens.analysis.message.run;
 import protolens.analysis.engine;
 import protolens.analysis.message.boundary.report;
 import protolens.core.result;
@@ -23,6 +24,8 @@ import protolens.cli.commands.message;
 import protolens.cli.commands.message.boundary;
 import protolens.cli.commands.message.output;
 import protolens.cli.commands.message.type;
+import protolens.cli.commands.message.periodic;
+import protolens.cli.commands.message.checksum;
 import protolens.cli.commands.message.relation;
 
 namespace protolens::application
@@ -58,6 +61,8 @@ int Application::Run(std::span<const std::string_view> args) const
         std::vector<std::unique_ptr<cli::Command>> commands;
         commands.push_back(std::make_unique<cli::MessageCommand>());
         commands.push_back(std::make_unique<cli::BoundaryCommand>());
+        commands.push_back(std::make_unique<cli::PeriodicCommand>());
+        commands.push_back(std::make_unique<cli::ChecksumCommand>());
         commands.push_back(std::make_unique<cli::TypeCommand>());
         commands.push_back(std::make_unique<cli::RelationCommand>());
         const cli::CommandChain chain(std::move(commands));
@@ -76,6 +81,8 @@ int Application::Run(std::span<const std::string_view> args) const
             {
                 err_ << "cli.output_failed: Cannot write command output\n";
             }
+            else if (const auto reason = handled->result.error().As<analysis::message::RunFailure>())
+                err_ << "message: " << analysis::message::RunError(*reason) << '\n';
             else if (const std::optional<analysis::message::CaptureFailure> capture =
                          handled->result.error().As<analysis::message::CaptureFailure>())
             {
@@ -92,7 +99,7 @@ int Application::Run(std::span<const std::string_view> args) const
             else if (const std::optional<cli::MessageFailure> failure =
                          handled->result.error().As<cli::MessageFailure>())
             {
-                constexpr std::array operations{"boundary", "type", "relation"};
+                constexpr std::array operations{"boundary", "type", "relation", "periodic", "checksum"};
                 const bool framing = failure->operation == cli::MessageOperation::Boundary;
                 const std::array messages{"Invalid period limit", "Cannot open input file", "Cannot read input file",
                                           framing ? "Input changed during boundary analysis"

@@ -23,6 +23,8 @@ Usage
 
 Commands
   boundary    Infer message boundaries in a raw binary stream
+  periodic    Detect periodic markers, identifier cycles and time schedules
+  checksum    Detect stored checksums and test their coverage
   type        Infer message types and their distinguishing fields
   relation    Infer relationships between messages and message types
 )";
