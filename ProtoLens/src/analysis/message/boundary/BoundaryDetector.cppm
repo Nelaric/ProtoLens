@@ -8,6 +8,7 @@ export module protolens.analysis.message.boundary;
 
 import std;
 import protolens.analysis.engine;
+import protolens.analysis.message.boundary.input;
 export import protolens.analysis.message.boundary.report;
 
 export namespace protolens::analysis::message::boundary
@@ -17,6 +18,13 @@ struct BoundaryRequest
 {
     std::filesystem::path input;    ///< Binary file.
     std::uint32_t maxPeriod = 4096; ///< Fixed period limit.
+};
+
+/// The same input metadata applies to discovery and subsequent replay.
+struct FramedInput
+{
+    InputFile input;       ///< Original file metadata.
+    BoundaryReport report; ///< Verified framing rules.
 };
 
 /// Coordinate independent inspections on a borrowed engine.
@@ -40,6 +48,15 @@ public:
      * @failure Join every submitted plan before releasing its workspace.
      */
     [[nodiscard]] Result<BoundaryReport> Run(const BoundaryRequest& request) const;
+
+    /**
+     * @brief Retain the original file metadata for downstream analysis.
+     * @param request Input path and maximum period.
+     * @pre Call outside the engine's worker threads.
+     * @validation Check the period and delegate reads to InputFile.
+     * @return Input and report together, or an input or execution error.
+     */
+    [[nodiscard]] Result<FramedInput> Inspect(const BoundaryRequest& request) const;
 
 private:
     /// AnalysisSession owns the tasks, each Run owns its borrowed data.

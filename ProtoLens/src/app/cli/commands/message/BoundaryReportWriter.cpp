@@ -15,6 +15,7 @@ import protolens.core.result;
 import protolens.analysis.message.boundary.report;
 import protolens.analysis.message.boundary.hypothesis;
 import protolens.cli.command;
+import protolens.cli.commands.message.output;
 import protolens.analysis.message.boundary.length.discovery;
 
 namespace protolens::cli
@@ -41,33 +42,6 @@ protected:
     static std::string_view BasisName(LayoutBasis basis)
     {
         return basis == LayoutBasis::FixedPrefix ? "FIXED_PREFIX" : "FIXED_SUFFIX";
-    }
-
-    static std::string FileName(const std::filesystem::path& path)
-    {
-        const std::u8string bytes = path.u8string();
-        return std::string(bytes.begin(), bytes.end());
-    }
-
-    static std::string EscapeName(std::string_view name)
-    {
-        std::string result;
-        for (const unsigned char ch : name)
-        {
-            if (ch == '"' || ch == '\\')
-            {
-                result.push_back('\\');
-            }
-            if (ch < 32)
-            {
-                result += std::format("\\u{:04x}", ch);
-            }
-            else
-            {
-                result.push_back(static_cast<char>(ch));
-            }
-        }
-        return result;
     }
 
     static std::string_view Strength(Support support)
@@ -208,7 +182,8 @@ public:
     {
         const FixedDiscovery& fixed = report.fixed;
         std::print(out, R"({{"input":{{"name":"{}","size_bytes":{}}},"status":"{}",)",
-                   EscapeName(FileName(report.name)), report.sizeBytes, StatusName(report.status));
+                   MessageOutput::Escape(MessageOutput::FileName(report.name)), report.sizeBytes,
+                   StatusName(report.status));
         std::print(out, R"("search":{{"fixed":{{"max_period":{},"effective_max":{},"exhaustive":{},"truncated":{}}})",
                    fixed.maxPeriod, fixed.effectiveMax, fixed.exhaustive, fixed.truncated);
         for (const Family& family : Families(report))
@@ -295,6 +270,8 @@ public:
     }
 
 private:
+    friend class ::protolens::cli::BoundaryReportWriter;
+
     static void WriteScore(std::ostream& out, const RegionScore& score)
     {
         std::print(out, R"("matches":{},"comparisons":{},"equality_rate":{},"baseline":{},"gain":{},"supported":{})",
@@ -575,7 +552,8 @@ public:
     {
         const FixedDiscovery& fixed = report.fixed;
 
-        std::println(out, "{}  {} bytes  {}", FileName(report.name), report.sizeBytes, StatusName(report.status));
+        std::println(out, "{}  {} bytes  {}", MessageOutput::FileName(report.name), report.sizeBytes,
+                     StatusName(report.status));
         if (report.status == BoundaryStatus::InsufficientData || report.status == BoundaryStatus::NoSignal)
         {
             std::println(out, "{}",
@@ -797,59 +775,15 @@ private:
 };
 } // namespace
 
-// Create the temporary file exclusively. A same-directory hard link
-// publishes the complete bytes only if the destination is still free.
-Result<void> BoundaryReportWriter::WriteFile(const std::filesystem::path& path, const BoundaryReport& report, bool json)
+void BoundaryReportWriter::WriteRuleMembers(std::ostream& out, const FramingRule& rule)
 {
-    std::filesystem::path temporary = path;
-    temporary += std::format(".{}.tmp", std::random_device{}());
-    std::ofstream file(temporary, std::ios::binary | std::ios::noreplace);
-    if (!file)
-    {
-        return std::unexpected(Error::From(OutputFailed{}));
-    }
-    struct Cleanup
-    {
-        const std::filesystem::path& path;
-        std::ofstream& file;
-
-        ~Cleanup()
-        {
-            if (file.is_open())
-            {
-                file.close();
-            }
-            std::error_code ignored;
-            std::filesystem::remove(path, ignored);
-        }
-    } cleanup{temporary, file};
-    (json ? JsonReportWriter::Write : TextReportWriter::Write)(file, report);
-    file.close();
-    if (!file)
-    {
-        return std::unexpected(Error::From(OutputFailed{}));
-    }
-    std::error_code error;
-    std::filesystem::create_hard_link(temporary, path, error);
-    if (error)
-    {
-        return std::unexpected(Error::From(OutputFailed{}));
-    }
-    return {};
+    JsonReportWriter::Parameters(out, rule);
 }
 
 Result<void> BoundaryReportWriter::Write(const BoundaryReport& report, std::ostream& out,
                                          const std::filesystem::path& path, bool json)
 {
-    if (!path.empty())
-    {
-        return WriteFile(path, report, json);
-    }
-    (json ? JsonReportWriter::Write : TextReportWriter::Write)(out, report);
-    if (!out)
-    {
-        return std::unexpected(Error::From(OutputFailed{}));
-    }
-    return {};
+    return MessageOutput::Publish(out, path, [&](std::ostream& stream)
+                                  { (json ? JsonReportWriter::Write : TextReportWriter::Write)(stream, report); });
 }
 } // namespace protolens::cli

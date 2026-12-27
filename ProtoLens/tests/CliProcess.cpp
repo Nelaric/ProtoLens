@@ -41,7 +41,7 @@ public:
         }
 
         const protolens::tests::ProcessResult version = runner.Run(std::array{"--version"});
-        if (version.code != 0 || !version.err.empty() || !version.out.contains("ProtoLens v0.2.0"))
+        if (version.code != 0 || !version.err.empty() || !version.out.contains("ProtoLens v0.2.1"))
         {
             std::print(std::cerr, "Invalid version, exit {}\nstdout=[{}]\nstderr=[{}]\n", version.code, version.out,
                        version.err);
@@ -50,7 +50,17 @@ public:
 
         const protolens::tests::ProcessResult parent = runner.Run(std::array{"message"});
         const protolens::tests::ProcessResult child = runner.Run(std::array{"help", "message", "boundary"});
+        const protolens::tests::ProcessResult typeHelp = runner.Run(std::array{"help", "message", "type"});
+        const protolens::tests::ProcessResult relationHelp = runner.Run(std::array{"help", "message", "relation"});
         const protolens::tests::ProcessResult versionHelp = runner.Run(std::array{"help", "version"});
+        if (typeHelp.code || relationHelp.code || !typeHelp.err.empty() || !relationHelp.err.empty() ||
+            !typeHelp.out.contains("message type <input>") || !relationHelp.out.contains("message relation <input>") ||
+            !parent.out.contains("type") || !parent.out.contains("relation") ||
+            !typeHelp.out.contains("--max-period") || !relationHelp.out.contains("--format"))
+        {
+            std::cerr << "Missing message analysis command or option.\n";
+            return 1;
+        }
         if (!root.out.contains("message") || root.out.contains("inspect") || parent.code != 0 || child.code != 0 ||
             !parent.err.empty() || !child.err.empty() || !parent.out.contains("boundary") ||
             !child.out.contains("--max-period") || versionHelp.code != 0 || !versionHelp.err.empty() ||
@@ -68,6 +78,25 @@ public:
             {{"message", "boundary", "--format=json", "-j2", "--help"}, 0, child.out},
             {{"message", "boundary", "--help", "--max-period=1"}, 2, ""},
             {{"message", "boundary"}, 2, ""},
+            {{"message", "type", "--help"}, 0, typeHelp.out},
+            {{"message", "type", "-h"}, 0, typeHelp.out},
+            {{"--help", "message", "type"}, 0, typeHelp.out},
+            {{"message", "relation", "--help"}, 0, relationHelp.out},
+            {{"message", "relation", "-h"}, 0, relationHelp.out},
+            {{"--help", "message", "relation"}, 0, relationHelp.out},
+            {{"message", "type", "--format=json", "--max-period=65536", "-j4", "-h"}, 0, typeHelp.out},
+            {{"message", "relation", "--max-period=2", "--help"}, 0, relationHelp.out},
+            {{"message", "type", "--help", "--max-period=65537"}, 2, ""},
+            {{"message", "relation", "--help", "--max-period=1"}, 2, ""},
+            {{"message", "type"}, 2, ""},
+            {{"message", "relation"}, 2, ""},
+            {{"message", "type", "a", "b"}, 2, ""},
+            {{"message", "relation", "a", "b"}, 2, ""},
+            {{"message", "relation", "--format=csv", "data.bin"}, 2, ""},
+            {{"message", "-j2", "relation", "data.bin"}, 2, ""},
+            {{"message", "type", "--version"}, 2, ""},
+            {{"-j1", "message", "type", "data.bin", "-j3"}, 2, ""},
+            {{"message", "relation", "-o", "file", "--output=file", "in"}, 2, ""},
             {{"message", "unknown"}, 2, ""},
             {{"message", "data.bin"}, 2, ""},
             {{"help", "message", "unknown"}, 2, ""},

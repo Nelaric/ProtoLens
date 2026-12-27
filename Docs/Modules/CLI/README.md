@@ -169,3 +169,5 @@ During schema construction, `TOptions::Describe` declares fields through `Declar
 2. Derive a concrete class from `TypedCommand<TOptions>`. Supply a `CommandSpec` and a constant local help page at construction. Implement the action in `Execute`.
 3. Register the node by its full path in the application and update its immediate parent's help page. Each command owns its wording. Check option spellings, defaults and examples whenever fields change.
 4. Verify exit status and both streams through the normal application entry point. Component tests should cover stable ties, passing on a mismatch, stopping after acceptance, equivalent entry points, conflicting requests, the separator and fresh defaults after a failed invocation.
+
+The [message analysis guide](../Message/README.md) explains the production `message boundary`, `message type` and `message relation` commands, their common options and the report scopes.

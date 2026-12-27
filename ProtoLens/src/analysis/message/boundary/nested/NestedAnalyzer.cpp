@@ -63,42 +63,6 @@ public:
         }
         return layouts;
     }
-
-    static std::optional<PayloadView> Open(const PayloadView& source, ByteRange record, const FramingRule& rule,
-                                           PayloadLayout layout)
-    {
-        const EscapedLengthRule* stuffed = std::get_if<EscapedLengthRule>(&rule);
-        std::uint64_t fieldEnd = 0;
-        if (layout.afterField)
-        {
-            const std::span<const std::byte> bytes = source.Bytes().subspan(record.begin, record.Size());
-            if (stuffed)
-            {
-                const RecordMeasure measured = stuffed->MeasureLogical(bytes, record.Size());
-                if (measured.status != RecordStatus::Complete)
-                    return {};
-                fieldEnd = stuffed->Offset() + measured.width;
-            }
-            else if (const LengthFieldRule* field = std::get_if<LengthFieldRule>(&rule))
-            {
-                fieldEnd = field->field.offset + FixedIntegerField::Width(field->field.encoding);
-            }
-            else
-            {
-                const VarIntField& variable = std::get<VarIntRule>(rule).field;
-                const DecodedField decoded = variable.Decode(bytes, record.Size());
-                if (decoded.status != RecordStatus::Complete)
-                    return {};
-                fieldEnd = variable.offset + decoded.width;
-            }
-        }
-        const std::optional<ByteRange> range = layout.Resolve(record, fieldEnd);
-        if (!range || range->Size() < 2)
-        {
-            return {};
-        }
-        return source.Slice(*range, stuffed ? &stuffed->escape : nullptr);
-    }
 };
 
 // Re-read bounded windows only. The public three-record preview never
@@ -115,7 +79,7 @@ public:
                                   std::uint64_t validationStart)
     {
         AnalysisScope scope{1, {}};
-        const std::vector<ByteRange> spans = SampleSpans(region, validationStart);
+        const std::vector<ByteRange> spans = AnalysisScope::ParentSpans(region, validationStart);
         if (spans.size() < region.lengths.count)
         {
             summary_.Limit("PARENT_SAMPLE");
@@ -138,7 +102,7 @@ public:
             }
             const std::span<const std::byte> raw = std::span(buffer_).subspan(record.begin - base_, record.Size());
             const PayloadView source({raw.begin(), raw.end()}, record.begin);
-            std::optional<PayloadView> view = LayoutInference::Open(source, {0, record.Size()}, rule, layout);
+            std::optional<PayloadView> view = PayloadView::Interior(source, {0, record.Size()}, rule, layout);
             if (view)
             {
                 if (!scope.Add(record, std::move(*view), record.begin >= validationStart))
@@ -151,31 +115,6 @@ public:
     }
 
 private:
-    static std::vector<ByteRange> SampleSpans(const FramingRegion& region, std::uint64_t validationStart)
-    {
-        if (!region.samples.empty() || region.lengths.minimum != region.lengths.maximum)
-        {
-            return region.samples;
-        }
-        const std::uint64_t stride = region.lengths.minimum;
-        std::vector<ByteRange> spans;
-        std::size_t training = 0;
-        for (std::uint64_t i = 0; i < region.lengths.count && spans.size() < AnalysisBudget::Samples; ++i)
-        {
-            const std::uint64_t begin = region.prefix.end + i * stride;
-            if (begin < validationStart)
-            {
-                if (training == AnalysisBudget::Samples / 2)
-                {
-                    i = (validationStart - region.prefix.end - 1) / stride;
-                    continue;
-                }
-                ++training;
-            }
-            spans.push_back({begin, begin + stride});
-        }
-        return spans;
-    }
     const InputFile& input_;
     AnalysisBudget& budget_;
     SearchSummary& summary_;
@@ -219,7 +158,7 @@ public:
                         break;
                     }
                     std::optional<PayloadView> view =
-                        LayoutInference::Open(parent.view, record.range, child.rule, layout);
+                        PayloadView::Interior(parent.view, record.range, child.rule, layout);
                     if (view && !inner.Add(raw, std::move(*view), parent.validation))
                     {
                         summary_.Limit("PARENT_SAMPLE");

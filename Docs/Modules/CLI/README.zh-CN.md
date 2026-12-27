@@ -169,3 +169,5 @@ classDiagram
 2. 实现继承 `TypedCommand<TOptions>` 的具体类，在构造时提供 `CommandSpec` 和本级帮助常量，在 `Execute` 中完成业务操作。
 3. 在应用层按完整路径登记节点，更新直接父级的帮助页。命令自行维护文案，修改选项时同步核对帮助中的拼写、默认值和示例。
 4. 通过正常应用入口验证退出码与两个输出流。组件测试覆盖同优先级顺序、未命中放行、接手后停止、等价入口、互斥请求、分隔符，以及失败后再次调用时的默认值隔离。
+
+[报文分析模块](../Message/README.zh-CN.md)介绍了实际登记的 `message boundary`、`message type` 和 `message relation` 命令、共用参数与报告范围。

@@ -7,6 +7,7 @@
 export module protolens.analysis.message.boundary.scope;
 
 import std;
+import protolens.analysis.message.boundary.hypothesis;
 import protolens.analysis.message.boundary.rule;
 import protolens.analysis.message.boundary.length.decoder;
 import protolens.analysis.message.boundary.cursor;
@@ -106,6 +107,18 @@ public:
      */
     [[nodiscard]] std::optional<PayloadView> Slice(ByteRange range, const EscapeRule* escape) const;
     /**
+     * @brief Locate a frozen interior using the actual encoded width.
+     * @param source Containing logical bytes.
+     * @param record Complete range in source.
+     * @param rule Parent wire format.
+     * @param layout Inferred skips at either end.
+     * @pre The record is contained in source.
+     * @return A mapped payload suitable for partitioning, or no value.
+     */
+    [[nodiscard]] static std::optional<PayloadView> Interior(const PayloadView& source, ByteRange record,
+                                                             const FramingRule& rule, PayloadLayout layout);
+
+    /**
      * @brief Restart one frozen rule entirely inside this parent.
      * @param rule Independent child parser.
      * @param[out] records Complete consecutive children before a stop.
@@ -142,6 +155,14 @@ struct AnalysisScope
     std::uint32_t depth;                ///< Depth of children.
     std::vector<PayloadSample> samples; ///< Independent inputs.
     std::uint64_t bytes = 0;            ///< Raw payload total.
+
+    /**
+     * @brief Choose bounded whole parents on either side of discovery.
+     * @param region Previously verified cuts or fixed stride.
+     * @param validationStart First byte excluded from discovery.
+     * @return Ordered file ranges, independent of display previews.
+     */
+    [[nodiscard]] static std::vector<ByteRange> ParentSpans(const FramingRegion& region, std::uint64_t validationStart);
 
     /**
      * @brief Admit one complete interior without crossing a parent.

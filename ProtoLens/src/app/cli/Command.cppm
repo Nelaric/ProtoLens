@@ -19,7 +19,9 @@ namespace protolens::cli
 /// Stable numbers for failures after a command has accepted its input.
 export enum class ErrorCode : std::uint16_t {
     /// Result stream failed.
-    OutputFailed = 1
+    OutputFailed = 1,
+    /// Message operation failed before a report was ready.
+    MessageFailed = 2
 };
 
 /// A failed result write. The application owns the destination stream.

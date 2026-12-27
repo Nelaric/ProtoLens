@@ -9,6 +9,8 @@ module protolens.cli.commands.message.boundary;
 import std;
 import protolens.core.result;
 import protolens.analysis.engine;
+import protolens.analysis.message;
+import protolens.cli.commands.message.output;
 import protolens.analysis.message.boundary;
 import protolens.analysis.message.boundary.report;
 import protolens.analysis.message.boundary.hypothesis;
@@ -51,19 +53,17 @@ BoundaryCommand::BoundaryCommand()
 {
 }
 
-Result<void> BoundaryCommand::Execute(const BoundaryOptions& options, const CommandContext& context) const
+Result<void> BoundaryCommand::Execute(const AnalysisOptions& options, const CommandContext& context) const
 {
     using namespace analysis::message::boundary;
-    const BoundaryDetector detector(context.Engine());
+    const analysis::message::MessageAnalysis detector(context.Engine());
     context.Log("Inferring message boundaries", 1);
-    const Result<BoundaryReport> report = detector.Run({options.input, static_cast<std::uint32_t>(options.maxPeriod)});
+    const Result<BoundaryReport> report =
+        detector.AnalyzeBoundary({options.input, static_cast<std::uint32_t>(options.maxPeriod)});
     if (!report)
     {
-        return std::unexpected(report.error());
+        return std::unexpected(MessageOutput::Context(MessageOperation::Boundary, report.error()));
     }
-    const bool file = !options.output.empty() && options.output != "-";
-    const bool json = options.format == ReportFormat::Json || (file && options.format == ReportFormat::Automatic);
-    return BoundaryReportWriter::Write(*report, context.Output(), file ? options.output : std::filesystem::path{},
-                                       json);
+    return BoundaryReportWriter::Write(*report, context.Output(), options.Destination(), options.Json());
 }
 } // namespace protolens::cli

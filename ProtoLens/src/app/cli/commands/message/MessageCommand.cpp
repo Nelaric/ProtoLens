@@ -23,6 +23,8 @@ Usage
 
 Commands
   boundary    Infer message boundaries in a raw binary stream
+  type        Infer message types and their distinguishing fields
+  relation    Infer relationships between messages and message types
 )";
 }
 

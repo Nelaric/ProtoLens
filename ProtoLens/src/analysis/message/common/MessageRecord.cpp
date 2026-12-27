@@ -1,0 +1,135 @@
+﻿// Copyright (c) 2026 Nelaric Contributors
+
+/**
+ * @file
+ * @brief Read aligned logical symbols and retain their raw spans.
+ */
+module protolens.analysis.message.record;
+
+import std;
+import protolens.analysis.message.boundary.rule;
+import protolens.analysis.message.boundary.length.decoder;
+
+namespace protolens::analysis::message
+{
+double Rate(std::uint64_t hits, std::uint64_t trials) noexcept
+{
+    return trials ? static_cast<double>(hits) / trials : 0.0;
+}
+
+double Prediction::Gain() const noexcept
+{
+    return eligible && controls ? Rate(matched, eligible) - Rate(background, controls) : 0.0;
+}
+
+const Symbol* MessageRecord::At(std::uint64_t offset) const noexcept
+{
+    if (offset >= length)
+        return nullptr;
+    if (offset < MessageBudget::Prefix)
+        return &symbols[offset];
+    const std::uint64_t remaining = length - offset;
+    if (remaining <= MessageBudget::Tail)
+        return &symbols[symbols.size() - remaining];
+    const std::uint64_t extra = offset - MessageBudget::Prefix;
+    return extra < interior.size() ? &interior[extra] : nullptr;
+}
+
+Reading MessageRecord::Read(Field field) const noexcept
+{
+    using namespace boundary;
+    std::uint64_t pos = 0;
+    std::uint64_t valid = rules;
+    switch (field.anchor)
+    {
+    case Anchor::RecordStart:
+        break;
+    case Anchor::FieldEnd:
+        if (!fieldEnd)
+            return {};
+        pos = fieldEnd;
+        valid &= fieldRules;
+        break;
+    case Anchor::PayloadStart:
+        if (!payloadStart)
+            return {};
+        pos = *payloadStart;
+        valid &= payloadRules;
+        break;
+    case Anchor::RecordEnd:
+        pos = length;
+        break;
+    }
+    if (field.offset < 0)
+    {
+        const std::uint64_t distance = static_cast<std::uint64_t>(-static_cast<std::int64_t>(field.offset));
+        if (distance > pos)
+            return {};
+        pos -= distance;
+    }
+    else
+        pos += field.offset;
+    if (pos >= length)
+        return {};
+
+    const bool variable = field.encoding == Encoding::Uleb128;
+    const IntegerEncoding encoding = static_cast<IntegerEncoding>(field.encoding);
+    const std::uint32_t limit = variable ? MaxFieldWidth : FixedIntegerField::Width(encoding);
+    std::array<std::byte, MaxFieldWidth> bytes{};
+    ByteRange range{};
+    for (std::uint32_t i = 0; i < limit; ++i)
+    {
+        const Symbol* symbol = At(pos + i);
+        if (!symbol)
+            return {};
+        if (!symbol->known)
+            return {FieldState::Unknown};
+        valid &= symbol->rules;
+        if (!valid)
+            return {FieldState::Structural};
+        if (!i)
+            range.begin = symbol->begin;
+        range.end = symbol->begin + symbol->width;
+        bytes[i] = symbol->value;
+        if (variable && !(std::to_integer<unsigned>(bytes[i]) & 128))
+            break;
+    }
+    const DecodedField result = variable ? VarIntField{0}.Decode(bytes, length - pos)
+                                         : FixedIntegerField{0, encoding}.Decode(bytes, length - pos);
+    if (result.status != RecordStatus::Complete)
+        return {FieldState::Invalid};
+    const std::uint32_t value = field.encoding == Encoding::UInt8 ? result.value & field.mask : result.value;
+    return {FieldState::Known, value, result.width, range, valid};
+}
+
+std::string MessageRecord::Preview() const
+{
+    return boundary::WireBytes::Hex(std::span(wire).first(std::min<std::size_t>(wire.size(), 32)));
+}
+
+std::vector<Field> FieldPositions(std::span<const MessageRecord> records)
+{
+    std::vector<Field> positions;
+    std::uint64_t maximum = 0;
+    bool field = false;
+    bool payload = false;
+    for (const MessageRecord& row : records)
+    {
+        maximum = std::max(maximum, row.length);
+        field |= row.fieldEnd != 0;
+        payload |= row.payloadStart.has_value();
+    }
+    for (int i = 0; i < 32 && static_cast<unsigned>(i) < maximum; ++i)
+        positions.push_back({Anchor::RecordStart, i});
+    for (int i = 0; i < 16 && static_cast<unsigned>(i) < maximum; ++i)
+    {
+        if (field)
+            positions.push_back({Anchor::FieldEnd, i});
+        if (payload)
+            positions.push_back({Anchor::PayloadStart, i});
+    }
+    for (int i = 1; i <= 8 && static_cast<unsigned>(i) <= maximum; ++i)
+        positions.push_back({Anchor::RecordEnd, -i});
+    return positions;
+}
+} // namespace protolens::analysis::message

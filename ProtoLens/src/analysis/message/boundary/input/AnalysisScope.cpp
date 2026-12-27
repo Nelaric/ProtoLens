@@ -7,6 +7,7 @@
 module protolens.analysis.message.boundary.scope;
 
 import std;
+import protolens.analysis.message.boundary.hypothesis;
 import protolens.analysis.message.boundary.rule;
 import protolens.analysis.message.boundary.length.decoder;
 import protolens.analysis.message.boundary.cursor;
@@ -139,6 +140,68 @@ RecordStatus PayloadView::Partition(const FramingRule& rule, std::vector<Complet
         start = record->range.end;
     }
     return records.size() >= 2 ? RecordStatus::Complete : RecordStatus::InvalidLength;
+}
+
+std::optional<PayloadView> PayloadView::Interior(const PayloadView& source, ByteRange record, const FramingRule& rule,
+                                                 PayloadLayout layout)
+{
+    const EscapedLengthRule* stuffed = std::get_if<EscapedLengthRule>(&rule);
+    std::uint64_t fieldEnd = 0;
+    if (layout.afterField)
+    {
+        const std::span<const std::byte> bytes = source.Bytes().subspan(record.begin, record.Size());
+        if (stuffed)
+        {
+            const RecordMeasure measured = stuffed->MeasureLogical(bytes, record.Size());
+            if (measured.status != RecordStatus::Complete)
+                return {};
+            fieldEnd = stuffed->Offset() + measured.width;
+        }
+        else if (const LengthFieldRule* field = std::get_if<LengthFieldRule>(&rule))
+        {
+            fieldEnd = field->field.offset + FixedIntegerField::Width(field->field.encoding);
+        }
+        else
+        {
+            const VarIntField& variable = std::get<VarIntRule>(rule).field;
+            const DecodedField decoded = variable.Decode(bytes, record.Size());
+            if (decoded.status != RecordStatus::Complete)
+                return {};
+            fieldEnd = variable.offset + decoded.width;
+        }
+    }
+    const std::optional<ByteRange> range = layout.Resolve(record, fieldEnd);
+    if (!range || range->Size() < 2)
+    {
+        return {};
+    }
+    return source.Slice(*range, stuffed ? &stuffed->escape : nullptr);
+}
+
+std::vector<ByteRange> AnalysisScope::ParentSpans(const FramingRegion& region, std::uint64_t validationStart)
+{
+    if (!region.samples.empty() || region.lengths.minimum != region.lengths.maximum)
+    {
+        return region.samples;
+    }
+    const std::uint64_t stride = region.lengths.minimum;
+    std::vector<ByteRange> spans;
+    std::size_t training = 0;
+    for (std::uint64_t i = 0; i < region.lengths.count && spans.size() < AnalysisBudget::Samples; ++i)
+    {
+        const std::uint64_t begin = region.prefix.end + i * stride;
+        if (begin < validationStart)
+        {
+            if (training == AnalysisBudget::Samples / 2)
+            {
+                i = (validationStart - region.prefix.end - 1) / stride;
+                continue;
+            }
+            ++training;
+        }
+        spans.push_back({begin, begin + stride});
+    }
+    return spans;
 }
 
 bool AnalysisScope::Add(ByteRange parent, PayloadView view, bool validation)
