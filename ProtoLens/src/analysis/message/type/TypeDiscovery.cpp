@@ -8,6 +8,10 @@
 module protolens.analysis.message.type;
 
 import std;
+import protolens.analysis.message.type.fields;
+import protolens.analysis.message.type.prediction;
+import protolens.analysis.message.type.proposals;
+import protolens.analysis.message.type.evidence;
 import protolens.analysis.message.replay;
 import protolens.analysis.message.record;
 import protolens.analysis.message.type.report;
@@ -24,6 +28,14 @@ std::uint32_t TypeModel::Label(const Selection& selection) const
     return found == vocabulary.end() ? 0 : found->second;
 }
 
+std::size_t TypeModel::ValidationRule() const noexcept
+{
+    std::uint64_t valid = mask;
+    for (const Predictor& target : targets)
+        valid &= target.rules;
+    return std::countr_zero(valid);
+}
+
 std::uint32_t TypeModel::Classify(const MessageRecord& row) const
 {
     return Label(Select(evidence.rule, row));
@@ -36,96 +48,215 @@ using Signature = std::vector<std::uint8_t>;
 constexpr std::size_t ProbeRows = 256;
 constexpr std::size_t ProbeGroups = 128;
 
-/// Prefer simple, readable fields. Numeric value magnitude has no weight.
-double Simplicity(const TypeRule& rule, bool wide)
+using Rows = std::span<const MessageRecord>;
+
+/// Baseline cost represents expression complexity, never business meaning.
+double Cost(const TypeRule& rule, bool wide)
 {
     if (const Field* field = std::get_if<Field>(&rule))
     {
-        const double location = std::abs(field->offset) * 0.05 + std::to_underlying(field->anchor) * 0.4;
+        const double distance = std::abs(field->offset) * 0.05 + std::to_underlying(field->anchor) * 0.4;
         if (field->encoding == Encoding::UInt8)
-            return (field->mask == 255
-                        ? 36.0
-                        : (field->mask == 128 || field->mask == 15 || field->mask == 240 || field->mask == 127 ? 19.0
-                                                                                                               : 17.0) -
-                              std::popcount(field->mask) * 0.15) -
-                   location;
+        {
+            if (field->mask == 255)
+                return distance;
+            const bool conventional =
+                field->mask == 128 || field->mask == 240 || field->mask == 15 || field->mask == 127;
+            return distance + (conventional ? 10 : 13) + std::popcount(field->mask) * 0.1;
+        }
         if (field->encoding == Encoding::Uleb128)
-            return (wide ? 34.0 : 18.0) - location;
-        return (field->encoding <= Encoding::UInt16BE ? 25.0 : 20.0) - location;
+            return distance + (wide ? 3 : 15);
+        return distance + (field->encoding <= Encoding::UInt16BE ? 7 : 12);
     }
+    if (const ByteSequence* bytes = std::get_if<ByteSequence>(&rule))
+        return 12 + bytes->width + std::abs(bytes->start.offset) * 0.1;
+    if (const StringToken* token = std::get_if<StringToken>(&rule))
+        return std::abs(token->start.offset) * 0.5;
     if (std::holds_alternative<CompositeRule>(rule))
-        return 23;
-    return std::holds_alternative<StructuralRule>(rule) ? 12 : 4;
+        return 12;
+    if (std::holds_alternative<Hierarchy>(rule))
+        return 14;
+    if (std::holds_alternative<EnumRange>(rule))
+        return 15;
+    if (std::holds_alternative<VariableOffset>(rule) || std::holds_alternative<ConditionalField>(rule))
+        return 13;
+    return std::holds_alternative<LengthGroup>(rule) ? 19 : 18;
 }
 
 struct Training
 {
     TypeModel model;
-    Signature labels;
-    std::vector<Selection> selections;
+    TrainingLabels data;
+    Signature signature;
 };
 
-/// First occurrence supplies canonical labels, independent of encoding.
-std::optional<Training> Fit(const TypeRule& rule, std::span<const MessageRecord> rows, Summary& summary)
+std::string_view Reason(const RuleEvidence& evidence)
+{
+    for (Role role : {Role::CounterProjection, Role::Counter, Role::Checksum, Role::Timestamp, Role::SessionId,
+                      Role::EndpointId, Role::Length, Role::Sequence})
+        if (std::ranges::contains(evidence.roles, role))
+            return RoleCode(role);
+    return "NON_TYPE_FIELD";
+}
+
+bool RelatedParts(const TypeRule& rule, const MessageRecord& row, const FieldAnalysis& fields)
+{
+    Field left;
+    Field right;
+    std::optional<Field> third;
+    if (const CompositeRule* composite = std::get_if<CompositeRule>(&rule))
+    {
+        left = composite->major;
+        right = composite->minor;
+    }
+    else if (const Hierarchy* tree = std::get_if<Hierarchy>(&rule))
+    {
+        left = tree->major;
+        right = tree->minor;
+        const auto branch = tree->branches.find(row.Read(left).value);
+        if (branch != tree->branches.end())
+            right = branch->second;
+        third = tree->leaf;
+    }
+    else
+        return false;
+    const Sources a = Inputs(row, row.Read(left));
+    const Sources b = Inputs(row, row.Read(right));
+    return fields.Dependent(a, b) || (third && fields.Dependent(a | b, Inputs(row, row.Read(*third))));
+}
+
+/**
+ * @brief An exact signature preserves distinct errors. Numerical code order
+ * does not influence the first-occurrence canonical label assignment.
+ */
+std::optional<Training> Fit(const TypeRule& rule, Rows rows, const FieldAnalysis& fields, Summary& summary,
+                            Diagnostics& diagnostics, std::string_view stage, const ScopeInfo& scope)
 {
     Training fit;
     TypeModel& model = fit.model;
+    TrainingLabels& data = fit.data;
     RuleEvidence& e = model.evidence;
     e.rule = rule;
+    const auto reject = [&](std::string_view reason, bool budget = false) -> std::optional<Training>
+    {
+        diagnostics.Record(stage, budget ? "NOT_EVALUATED" : "REJECTED", reason, rule, e.dependencies);
+        if (!budget)
+            ++summary.rejected;
+        return {};
+    };
     model.mask = ~0ull;
-    fit.labels.reserve(rows.size());
-    fit.selections.reserve(rows.size());
+    data.labels.reserve(rows.size());
+    data.selections.reserve(rows.size());
+    fit.signature.reserve(rows.size());
     std::array<std::uint32_t, MessageBudget::Classes> counts{};
-    std::optional<std::uint64_t> previous;
     const Field* scalar = std::get_if<Field>(&rule);
     const std::optional<std::uint32_t> maximum = scalar ? scalar->CounterMaximum() : std::nullopt;
+    std::size_t applicable = rows.size();
     std::uint64_t increments = 0;
     std::uint64_t decrements = 0;
     std::uint64_t comparable = 0;
+    std::uint64_t switches = 0;
     bool wide = false;
-    for (const MessageRecord& row : rows)
+    bool dependent = false;
+    Sources inputs;
+    for (std::size_t i = 0; i < rows.size(); ++i)
     {
+        const MessageRecord& row = rows[i];
         const Selection selection = Select(rule, row);
-        fit.selections.push_back(selection);
+        data.selections.push_back(selection);
         if (selection.state != Assignment::Assigned)
         {
-            fit.labels.push_back(
+            if (selection.state == Assignment::NotApplicable)
+                --applicable;
+            data.labels.push_back(0);
+            fit.signature.push_back(
                 static_cast<std::uint8_t>(MessageBudget::Classes + std::to_underlying(selection.state)));
-            previous.reset();
             continue;
         }
+        inputs |= selection.inputs;
+        if (!dependent && (std::holds_alternative<CompositeRule>(rule) || std::holds_alternative<Hierarchy>(rule)))
+            dependent = RelatedParts(rule, row, fields);
         model.mask &= selection.rules;
         if (!model.mask)
-            return {};
+            return reject("INCOMPATIBLE_FRAMING");
         const auto [it, inserted] =
             model.vocabulary.try_emplace(selection.value, static_cast<std::uint32_t>(model.vocabulary.size() + 1));
         if (inserted)
         {
             if (it->second > MessageBudget::Classes)
             {
+                if (fields.Annotate(e, inputs))
+                    return reject(Reason(e));
                 summary.Limit("TYPE_CLASSES");
-                return {};
+                return reject("TYPE_CLASSES", true);
             }
             e.values.push_back(selection.value);
         }
         ++counts[it->second - 1];
-        fit.labels.push_back(static_cast<std::uint8_t>(it->second));
+        data.labels.push_back(static_cast<std::uint8_t>(it->second));
+        fit.signature.push_back(data.labels.back());
         ++e.observations;
         wide |= selection.width > 1;
-        if (previous)
+        if (i && data.labels[i - 1] && row.Follows(rows[i - 1]))
         {
             ++comparable;
-            const bool wrap = maximum && *previous == *maximum && !selection.value;
+            const std::uint64_t previous = data.selections[i - 1].value;
+            const bool wrap = maximum && previous == *maximum && !selection.value;
             e.wraps += wrap;
-            // Alternating adjacent codes are not a monotonic counter.
-            increments += wrap || selection.value == *previous + 1;
-            decrements += *previous == selection.value + 1 || (maximum && !*previous && selection.value == *maximum);
+            increments += wrap || selection.value == previous + 1;
+            decrements += previous == selection.value + 1 || (maximum && !previous && selection.value == *maximum);
+            switches += previous != selection.value;
         }
-        previous = selection.value;
     }
     e.distinct = e.values.size();
-    if (e.distinct < 2 || e.distinct == e.observations || e.observations * 5 < rows.size() * 3)
-        return {};
+    data.classes = e.values.size();
+    data.applicable = applicable;
+    data.rules = model.mask;
+    data.byLength = std::holds_alternative<LengthGroup>(rule);
+    data.phasePeriod = scope.phasePeriod;
+    data.wirePhase = scope.wirePhase;
+    const std::uint8_t reserved = scalar && scalar->encoding == Encoding::UInt8 ? fields.CounterBits(inputs) : 0;
+    if (reserved)
+    {
+        const std::uint8_t counter = scalar->mask & reserved;
+        if (counter && counter != scalar->mask)
+        {
+            Field first = *scalar;
+            Field second = *scalar;
+            first.mask &= ~counter;
+            second.mask = counter;
+            data.parts = {first, second};
+            for (Selection& part : data.selections)
+            {
+                part.parts[1] = part.parts[0] & second.mask;
+                part.parts[0] &= first.mask;
+            }
+        }
+    }
+    if (e.distinct < 2)
+        return reject(!e.observations ? "UNREADABLE" : "CONSTANT");
+    const bool excluded = fields.Annotate(e, inputs);
+    if (dependent)
+        return reject("DEPENDENT_FIELDS");
+    if (excluded)
+        return reject(Reason(e));
+    // Do not spend a full trial on a joint rule that is guaranteed to
+    // enumerate counter, checksum or length values as extra leaf codes.
+    if (const CompositeRule* pair = std::get_if<CompositeRule>(&rule))
+    {
+        for (const Field& part : {pair->major, pair->minor})
+        {
+            Sources component;
+            for (const MessageRecord& row : rows)
+                component |= Inputs(row, row.Read(part));
+            RuleEvidence detail{};
+            detail.rule = part;
+            if (fields.Annotate(detail, component))
+                return reject(Reason(detail));
+        }
+    }
+    if (e.distinct == e.observations || e.observations * 5 < applicable * 3)
+        return reject(e.distinct == e.observations ? "UNIQUE_VALUES" : "LOW_COVERAGE");
     for (std::uint32_t count : counts)
     {
         if (!count)
@@ -139,159 +270,24 @@ std::optional<Training> Fit(const TypeRule& rule, std::span<const MessageRecord>
     e.repeatRate = 1 - e.singletonRate;
     e.monotonicRate = Rate(std::max(increments, decrements), comparable);
     if (e.repeatRate < 0.5 || (rows.size() >= 8 && e.singletonRate > 0.3))
-        return {};
-    model.merit = Simplicity(rule, wide) + 12 * Rate(e.observations, rows.size()) + 10 * e.repeatRate -
-                  4 * std::log2(static_cast<double>(e.distinct)) - (comparable >= 8 && e.monotonicRate > 0.85 ? 30 : 0);
+        return reject("LOW_TYPE_SUPPORT");
+    if (comparable >= 12 && Rate(switches, comparable) < 0.08)
+        e.penalty += 5;
+    // A proven counter specifies the mask for its complement exactly.
+    // Preserve that interpretation before exploring arbitrary bit subsets.
+    const bool complement = reserved && scalar->mask == static_cast<std::uint8_t>(~reserved);
+    e.penalty += (complement ? 4.0 : Cost(rule, wide)) + 4 * std::log2(static_cast<double>(e.distinct));
+    model.merit = 36 + 12 * Rate(e.observations, rows.size()) + 10 * e.repeatRate - e.penalty;
+    if (!e.roles.empty() && stage == "PROBE")
+        diagnostics.Record(stage, "DEPRIORITIZED", RoleCode(e.roles.front()), rule, e.dependencies);
     return fit;
-}
-
-/// Sparse observations are a separate presence prediction, never a zero.
-struct Column
-{
-    Field field;
-    bool presence = false;
-    std::vector<Reading> readings;
-    std::vector<std::uint32_t> values;
-    std::uint32_t mode = 0;
-    std::uint32_t distinct = 0;
-    std::uint32_t available = 0;
-};
-
-struct Histogram
-{
-    std::array<unsigned, 256> counts{};
-    unsigned mode = 0;
-    unsigned best = 0;
-    unsigned total = 0;
-
-    void Add(unsigned value)
-    {
-        const unsigned n = ++counts[value];
-        ++total;
-        if (n > best || (n == best && value < mode))
-        {
-            mode = value;
-            best = n;
-        }
-    }
-};
-
-Column Measure(Field field, bool presence, std::span<const MessageRecord> rows)
-{
-    Column column{field, presence, {}, {}};
-    Histogram counts;
-    for (const MessageRecord& row : rows)
-    {
-        const Reading reading = row.Read(field);
-        column.readings.push_back(reading);
-        if (!reading && !(presence && reading.state == FieldState::Missing))
-        {
-            column.values.push_back(256);
-            continue;
-        }
-        const unsigned value = presence ? static_cast<unsigned>(bool(reading)) : reading.value;
-        column.values.push_back(value);
-        column.distinct += !counts.counts[value];
-        counts.Add(value);
-    }
-    column.mode = counts.mode;
-    column.available = counts.total;
-    return column;
-}
-
-bool Alias(const Column& a, const Column& b)
-{
-    if (a.field.mask != b.field.mask || a.presence != b.presence)
-        return false;
-    for (std::size_t i = 0; i < a.readings.size(); ++i)
-    {
-        const Reading& left = a.readings[i];
-        const Reading& right = b.readings[i];
-        if (left.state != right.state || left.raw.begin != right.raw.begin || left.raw.end != right.raw.end)
-            return false;
-    }
-    return true;
-}
-
-/// Freeze per-class modes and compare to modes at the same logical length.
-std::optional<Predictor> Predict(const Training& fit, const Column& column, std::span<const MessageRecord> rows)
-{
-    // Existence at a fixed offset is implied by record length and
-    // therefore cannot confirm a length-only partition.
-    if (std::holds_alternative<LengthGroup>(fit.model.evidence.rule))
-    {
-        // A tail-relative position may move over a constant prefix when
-        // lengths change. An apparent dependence then follows from the
-        // coordinate system alone. Compare only aligned interior bytes.
-        if (column.presence || column.field.anchor == Anchor::RecordEnd)
-            return {};
-        bool direct = true;
-        std::optional<std::int64_t> adjustment;
-        for (std::size_t i = 0; i < rows.size(); ++i)
-        {
-            if (column.values[i] >= 256)
-                continue;
-            const std::int64_t difference = static_cast<std::int64_t>(rows[i].length) - column.values[i];
-            if (adjustment && *adjustment != difference)
-            {
-                direct = false;
-                break;
-            }
-            adjustment = difference;
-        }
-        if (direct)
-            return {};
-    }
-    if (column.distinct < 2 || column.available * 5 < rows.size() * 3)
-        return {};
-    Predictor predictor{column.field, column.presence, column.mode, {}, {}};
-    std::vector<Histogram> classes(fit.model.vocabulary.size());
-    std::map<std::uint64_t, Histogram> lengths;
-    std::size_t trials = 0;
-    for (std::size_t i = 0; i < rows.size(); ++i)
-    {
-        const std::uint8_t label = fit.labels[i];
-        if (label > classes.size() || column.values[i] == 256)
-            continue;
-        const Reading& observed = column.readings[i];
-        if (fit.selections[i].Uses(observed) || (observed && !(observed.rules & fit.model.mask)))
-            return {};
-        if (observed)
-            predictor.rules &= observed.rules;
-        classes[label - 1].Add(column.values[i]);
-        if (lengths.size() < 64 || lengths.contains(rows[i].length))
-            lengths[rows[i].length].Add(column.values[i]);
-        ++trials;
-    }
-    if (trials * 2 < rows.size() || !(predictor.rules & fit.model.mask))
-        return {};
-    std::int64_t gain = 0;
-    for (const Histogram& group : classes)
-    {
-        predictor.modes.push_back(group.total ? group.mode : 256u);
-        gain += group.best;
-    }
-    for (const auto& [length, group] : lengths)
-        if (group.total >= 2 && !std::holds_alternative<LengthGroup>(fit.model.evidence.rule))
-            predictor.lengths.emplace(length, group.mode);
-    for (std::size_t i = 0; i < rows.size(); ++i)
-    {
-        if (fit.labels[i] > classes.size() || column.values[i] == 256)
-            continue;
-        const std::map<std::uint64_t, std::uint32_t>::const_iterator it = predictor.lengths.find(rows[i].length);
-        gain -= column.values[i] == (it == predictor.lengths.end() ? predictor.background : it->second);
-    }
-    predictor.gain = static_cast<double>(gain) / trials;
-    if (predictor.gain <= 0)
-        return {};
-    return predictor;
 }
 
 struct Proposal
 {
     TypeRule rule;
     double merit;
-    std::uint64_t classes;
+    std::size_t classes;
 };
 
 struct Family
@@ -299,25 +295,85 @@ struct Family
     std::vector<Proposal> rules;
     double merit = 0;
     std::size_t id = 0;
-    const Signature* labels = nullptr;
-    std::optional<Predictor> witness;
-    std::uint64_t classes = 0;
+    Predictions predictions;
 };
 
-/// Bound nomination costs before evaluating the entire discovery sample.
+bool Special(const TypeRule& rule)
+{
+    return !std::holds_alternative<Field>(rule) && !std::holds_alternative<ByteSequence>(rule);
+}
+
+/**
+ * @brief Keep the first representative of every method before spending the
+ * remaining budget on interchangeable masks and integer encodings.
+ */
+void Diversify(std::vector<Proposal>& rules)
+{
+    std::set<std::size_t> seen;
+    for (std::size_t i = 0, next = 0; i < rules.size(); ++i)
+    {
+        std::size_t key = rules[i].rule.index();
+        if (const Field* field = std::get_if<Field>(&rules[i].rule))
+        {
+            const unsigned pattern = field->mask >> std::countr_zero(static_cast<unsigned>(field->mask));
+            key = 32 + std::to_underlying(field->encoding);
+            if (field->mask != 255)
+                key = (pattern & (pattern + 1)) ? 49 : 48;
+        }
+        if (seen.insert(key).second)
+        {
+            std::rotate(rules.begin() + next, rules.begin() + i, rules.begin() + i + 1);
+            ++next;
+        }
+    }
+}
+
+// A framing length is excluded from the corresponding field reader.
+// Keep the reason visible in the field and comparison reports as well.
+void FramingRoles(const ReplayPlan& plan, Rows rows, Diagnostics& report)
+{
+    std::set<Field> seen;
+    const auto add = [&](const auto& base)
+    {
+        Field field{Anchor::RecordStart, static_cast<int>(base.field.offset)};
+        std::uint32_t width = 1;
+        if constexpr (requires { base.field.encoding; })
+        {
+            field.encoding = static_cast<Encoding>(base.field.encoding);
+            width = boundary::FixedIntegerField::Width(base.field.encoding);
+        }
+        else
+            field.encoding = Encoding::Uleb128;
+        if (!seen.insert(field).second)
+            return;
+        const bool excluded = std::ranges::all_of(rows, [&](const MessageRecord& row)
+                                                  { return row.Read(field).state == FieldState::Structural; });
+        report.roles.push_back(
+            {field, Role::Length, excluded, rows.size(), rows.size(), 0, 0, "FRAMING_LENGTH", width});
+    };
+    for (const boundary::FramingRule& framing : plan.rules)
+    {
+        if (const auto* fixed = std::get_if<boundary::LengthFieldRule>(&framing))
+            add(*fixed);
+        else if (const auto* variable = std::get_if<boundary::VarIntRule>(&framing))
+            add(*variable);
+        else if (const auto* escaped = std::get_if<boundary::EscapedLengthRule>(&framing))
+            std::visit(add, escaped->base);
+    }
+}
+
 class Discovery final
 {
 public:
-    Discovery(const ReplayPlan& plan, std::span<const MessageRecord> rows, Summary& summary, std::stop_token stop)
-        : plan_(plan), rows_(rows), summary_(summary), stop_(stop)
+    Discovery(const ReplayPlan& plan, Rows rows, Summary& summary, Diagnostics& diagnostics, std::stop_token stop)
+        : plan_(plan), rows_(rows), summary_(summary), diagnostics_(diagnostics), stop_(stop),
+          fields_(std::make_shared<FieldAnalysis>(rows, diagnostics, summary, stop))
     {
         if (rows.size() <= ProbeRows)
         {
             sample_.assign(rows.begin(), rows.end());
             return;
         }
-        // Include both ends and short contiguous runs. Sampling a single
-        // row at a fixed stride can entirely hide alternating message codes.
         constexpr std::size_t run = 8;
         constexpr std::size_t groups = ProbeRows / run;
         for (std::size_t i = 0; i < groups; ++i)
@@ -329,327 +385,206 @@ public:
 
     std::vector<TypeModel> Run()
     {
-        Nominate(LengthGroup{});
-        for (const Field& position : FieldPositions(sample_))
-        {
-            if (stop_.stop_requested())
-                return {};
-            Scalars(position);
-        }
-        if (rows_.size() >= 8)
-            Joint();
+        if (stop_.stop_requested())
+            return {};
+        columns_ = Features(sample_, *fields_);
+        clusters_ = ClusterLayouts(sample_, columns_, *fields_, stop_);
+        if (clusters_)
+            Nominate(clusters_->rule);
+        Propose(sample_, summary_, stop_, [&](const TypeRule& rule) { Nominate(rule); });
         std::vector<Family*> order;
         for (auto& [labels, family] : families_)
         {
             family.id = order.size() + 1;
-            family.labels = &labels;
-            family.classes = family.rules.front().classes;
+            std::ranges::stable_sort(family.rules, std::greater{}, &Proposal::merit);
             family.merit = family.rules.front().merit;
+            Diversify(family.rules);
+            if (family.rules.size() > 24)
+            {
+                summary_.Limit("EQUIVALENT_RULES");
+                for (const Proposal& omitted : std::span(family.rules).subspan(24))
+                    diagnostics_.Record("PROBE", "NOT_EVALUATED", "EQUIVALENT_RULES", omitted.rule);
+                family.rules.resize(24);
+            }
             order.push_back(&family);
         }
         const auto rank = [](const Family* a, const Family* b) { return a->merit > b->merit; };
         std::ranges::stable_sort(order, rank);
-        if (order.size() > ProbeGroups)
-        {
-            summary_.Limit("TYPE_SHORTLIST");
-            PreserveLength(order, ProbeGroups);
-        }
+        Limit(order, ProbeGroups, "TYPE_SHORTLIST");
         for (Family* family : order)
         {
             if (stop_.stop_requested())
                 return {};
-            const std::optional<Training> fit = Fit(family->rules.front().rule, sample_, summary_);
-            if (fit)
-            {
-                family->witness = Best(*fit);
-                if (family->witness && rows_.size() >= 8)
-                    family->merit += 180 * family->witness->gain;
-            }
+            const Proposal& primary = family->rules.front();
+            const std::optional<Training> fit =
+                Fit(primary.rule, sample_, *fields_, summary_, diagnostics_, "SCREEN", plan_.info);
+            if (!fit)
+                continue;
+            family->predictions = Screen(sample_, fit->data, columns_, *fields_);
+            if (rows_.size() >= 8)
+                family->merit += family->predictions.merit;
         }
         std::ranges::stable_sort(order, rank);
         std::vector<Family*> selected;
         for (Family* family : order)
         {
-            if (Keep(*family, selected))
+            const Proposal& first = family->rules.front();
+            const Field* field = std::get_if<Field>(&first.rule);
+            const bool explainable =
+                std::ranges::any_of(family->rules, [](const Proposal& proposal) { return Special(proposal.rule); });
+            const bool repeated = first.classes * 3 <= rows_.size();
+            if (!family->predictions.targets.empty() || explainable ||
+                (field && field->mask == 255 && (repeated || rows_.size() < 8)))
                 selected.push_back(family);
             else
-                ++summary_.rejected;
+            {
+                for (const Proposal& proposal : family->rules)
+                {
+                    diagnostics_.Record("SCREEN", "REJECTED", "NO_INDEPENDENT_TARGET", proposal.rule);
+                    ++summary_.rejected;
+                }
+            }
         }
+        Limit(selected, 10, "TYPE_PARTITIONS");
         return Freeze(selected);
     }
 
 private:
-    static bool LengthFamily(const Family& family)
+    void Limit(std::vector<Family*>& order, std::size_t limit, std::string_view reason)
     {
-        return std::ranges::any_of(family.rules,
-                                   [](const Proposal& p) { return std::holds_alternative<LengthGroup>(p.rule); });
-    }
-
-    static void PreserveLength(std::vector<Family*>& order, std::size_t limit)
-    {
-        const std::vector<Family*>::iterator length =
-            std::ranges::find_if(order, [](const Family* family) { return LengthFamily(*family); });
-        if (length != order.end() && length >= order.begin() + limit)
-            std::iter_swap(length, order.begin() + limit - 1);
-        order.resize(limit);
-    }
-
-    // A refinement must explain something that its coarser partition
-    // cannot already predict. Extra constant bits and size-dependent
-    // suffixes otherwise manufacture convincing but redundant subtypes.
-    bool Keep(const Family& family, const std::vector<Family*>& selected) const
-    {
-        const TypeRule& rule = family.rules.front().rule;
-        const Field* field = std::get_if<Field>(&rule);
-        if (LengthFamily(family))
-            return true;
-        if (rows_.size() < 8)
+        if (order.size() <= limit)
+            return;
+        summary_.Limit(std::string(reason));
+        // Reserve one candidate for each method, including structure-first
+        // families, then fill by merit without changing the leader.
+        std::set<std::size_t> seen;
+        std::set<std::size_t> keep;
+        for (const Family* family : order)
         {
-            if (family.classes > 2 && family.classes * 2 > rows_.size())
-                return false;
-            if (family.classes * 2 > rows_.size() && !selected.empty())
-                return false;
-            if (field && field->mask == 255)
-                return true;
-            return family.classes * 2 <= rows_.size() && family.witness && family.witness->gain >= 0.25;
-        }
-        if (!family.witness || family.witness->gain < 0.08)
-        {
-            if (!field || field->mask != 255 || family.classes * 3 > rows_.size())
-                return false;
-        }
-        for (const Family* simpler : selected)
-        {
-            if (simpler->classes >= family.classes)
-                continue;
-            if (family.witness && (!simpler->witness || family.witness->gain > simpler->witness->gain + 0.05))
-                continue;
-            std::array<std::uint8_t, MessageBudget::Classes + 1> mapping{};
-            bool refines = true;
-            for (std::size_t i = 0; i < family.labels->size(); ++i)
+            if (keep.size() >= limit)
+                break;
+            if (keep.size() < 3)
+                keep.insert(family->id);
+            for (const Proposal& proposal : family->rules)
             {
-                const std::uint8_t label = (*family.labels)[i];
-                const std::uint8_t parent = (*simpler->labels)[i];
-                if (label > MessageBudget::Classes || parent > MessageBudget::Classes)
-                {
-                    refines &= label == parent;
-                    continue;
-                }
-                if (mapping[label] && mapping[label] != parent)
-                {
-                    refines = false;
-                    break;
-                }
-                mapping[label] = parent;
+                if (seen.insert(proposal.rule.index()).second)
+                    keep.insert(family->id);
             }
-            if (refines)
-                return false;
         }
-        return true;
+        for (const Family* family : order)
+        {
+            if (keep.size() >= limit)
+                break;
+            keep.insert(family->id);
+        }
+        std::erase_if(order,
+                      [&](const Family* family)
+                      {
+                          if (keep.contains(family->id))
+                              return false;
+                          for (const Proposal& proposal : family->rules)
+                              diagnostics_.Record("SHORTLIST", "NOT_EVALUATED", reason, proposal.rule);
+                          return true;
+                      });
     }
 
     void Nominate(const TypeRule& rule)
     {
         ++summary_.tested;
-        std::optional<Training> fit = Fit(rule, sample_, summary_);
+        const std::optional<Training> fit = Fit(rule, sample_, *fields_, summary_, diagnostics_, "PROBE", plan_.info);
         if (!fit)
-        {
-            ++summary_.rejected;
             return;
-        }
         ++summary_.shortlisted;
-        Family& family = families_[fit->labels];
-        family.rules.push_back({rule, fit->model.merit, fit->model.evidence.distinct});
-        std::ranges::stable_sort(family.rules, std::greater{}, &Proposal::merit);
-        if (family.rules.size() > 24)
-        {
-            summary_.Limit("EQUIVALENT_RULES");
-            const std::vector<Proposal>::iterator length = std::ranges::find_if(
-                family.rules, [](const Proposal& p) { return std::holds_alternative<LengthGroup>(p.rule); });
-            if (length != family.rules.end() && length >= family.rules.begin() + 24)
-                std::iter_swap(length, family.rules.begin() + 23);
-            family.rules.resize(24);
-        }
+        Family& family = families_[fit->signature];
+        family.rules.push_back({rule, fit->model.merit, fit->data.classes});
     }
 
-    void Scalars(Field position)
+    std::optional<TypeModel> FreezeOne(const Family& family, std::size_t index)
     {
-        const Column column = Measure(position, false, sample_);
-        if (column.available * 5 < sample_.size() * 3)
-        {
-            if (column.available && column.available < sample_.size())
-                AddColumn(Measure(position, true, sample_));
-            return;
-        }
-        Nominate(position);
-        for (Encoding encoding :
-             {Encoding::UInt16LE, Encoding::UInt16BE, Encoding::UInt32LE, Encoding::UInt32BE, Encoding::Uleb128})
-        {
-            Field encoded = position;
-            encoded.encoding = encoding;
-            Nominate(encoded);
-        }
-        if (column.available < sample_.size())
-            AddColumn(Measure(position, true, sample_));
-        if (column.distinct < 2)
-            return;
-        const bool alias = std::ranges::any_of(columns_, [&](const Column& old) { return Alias(column, old); });
-        if (column.distinct <= 32)
-            AddColumn(column);
-        for (unsigned mask : {15u, 240u})
-        {
-            position.mask = static_cast<std::uint8_t>(mask);
-            AddColumn(Measure(position, false, sample_));
-        }
-        if (alias || rows_.size() < 4)
-            return;
-        // An unchanged mask that selects no varying bit cannot split rows.
-        unsigned varying = 0;
-        for (unsigned value : column.values)
-            if (value < 256)
-                varying |= value ^ column.mode;
-        for (unsigned first = 0; first < 8; ++first)
-        {
-            for (unsigned width = 1; width <= 8 - first; ++width)
-            {
-                const unsigned mask = ((1u << width) - 1) << first;
-                if (mask == 255 || !(mask & varying))
-                    continue;
-                if ((mask & varying) == varying && mask != varying && mask != 15 && mask != 240 && mask != 127)
-                    continue;
-                if (width > 1 && mask != 15 && mask != 240 && mask != 127 && mask != 254 &&
-                    (!(varying & (1u << first)) || !(varying & (1u << (first + width - 1)))))
-                    continue;
-                position.mask = static_cast<std::uint8_t>(mask);
-                Nominate(position);
-            }
-        }
-    }
-
-    void AddColumn(Column column)
-    {
-        if (column.distinct < 2 || std::ranges::any_of(columns_, [&](const Column& old) { return Alias(column, old); }))
-            return;
-        columns_.push_back(std::move(column));
-    }
-
-    void Joint()
-    {
-        std::vector<const Column*> units;
-        for (const Column& column : columns_)
-        {
-            if (column.distinct > 12 || column.available * 5 < sample_.size() * 4)
-                continue;
-            if (units.size() >= 16)
-            {
-                summary_.Limit("JOINT_COLUMNS");
-                break;
-            }
-            units.push_back(&column);
-            if (column.presence || column.distinct > 2)
-                Nominate(StructuralRule{
-                    {ShapeTerm{column.field, column.presence ? std::nullopt : std::optional{column.mode}}}});
-        }
-        for (std::size_t i = 0; i < units.size(); ++i)
-        {
-            for (std::size_t j = i + 1; j < units.size(); ++j)
-            {
-                const Column& a = *units[i];
-                const Column& b = *units[j];
-                if (a.field.anchor == b.field.anchor && a.field.offset == b.field.offset)
-                    continue;
-                if (!a.presence && !b.presence)
-                {
-                    std::set<std::pair<unsigned, unsigned>> pairs;
-                    for (std::size_t k = 0; k < sample_.size(); ++k)
-                        if (a.values[k] < 256 && b.values[k] < 256)
-                            pairs.emplace(a.values[k], b.values[k]);
-                    if (pairs.size() > std::max(a.distinct, b.distinct) && pairs.size() * 2 <= sample_.size())
-                        Nominate(CompositeRule{a.field, b.field});
-                }
-                const ShapeTerm left{a.field, a.presence ? std::nullopt : std::optional{a.mode}};
-                const ShapeTerm right{b.field, b.presence ? std::nullopt : std::optional{b.mode}};
-                Nominate(StructuralRule{{left, right}});
-            }
-        }
-    }
-
-    std::optional<Predictor> Best(const Training& fit) const
-    {
-        std::optional<Predictor> best;
-        for (const Column& column : columns_)
-        {
-            std::optional<Predictor> candidate = Predict(fit, column, sample_);
-            if (candidate && (!best || candidate->gain > best->gain))
-                best = std::move(candidate);
-        }
-        return best;
-    }
-
-    std::optional<TypeModel> FreezeOne(const Proposal& proposal, std::size_t family)
-    {
-        const std::optional<Training> probe = Fit(proposal.rule, sample_, summary_);
+        TypeRule rule = family.rules[index].rule;
+        std::optional<Training> probe = Fit(rule, sample_, *fields_, summary_, diagnostics_, "SCREEN", plan_.info);
         if (!probe)
             return {};
-        const std::optional<Predictor> predictor = Best(*probe);
-        std::optional<Training> fit = Fit(proposal.rule, rows_, summary_);
+        const Predictions proposal = index == 0 ? family.predictions : Screen(sample_, probe->data, columns_, *fields_);
+        // A probe dictionary can omit a rare token. Extend it only here,
+        // before reading any held-out byte, using exact string equality.
+        if (StringToken* token = std::get_if<StringToken>(&rule))
+        {
+            for (const MessageRecord& row : rows_)
+            {
+                const std::optional<std::string> text = Token(row, token->start);
+                if (!text || std::ranges::contains(token->tokens, *text))
+                    continue;
+                if (token->tokens.size() >= MessageBudget::Classes)
+                {
+                    summary_.Limit("TYPE_CLASSES");
+                    diagnostics_.Record("FREEZE", "NOT_EVALUATED", "TYPE_CLASSES", rule);
+                    return {};
+                }
+                token->tokens.push_back(*text);
+            }
+        }
+        std::optional<Training> fit = Fit(rule, rows_, *fields_, summary_, diagnostics_, "FREEZE", plan_.info);
         if (!fit)
             return {};
         TypeModel& model = fit->model;
-        if (predictor)
+        Predictions frozen = FreezePredictions(rows_, fit->data, proposal, rule, *fields_);
+        if (rows_.size() >= 8)
+            model.merit += frozen.merit;
+        model.evidence.ablation = std::move(frozen.ablation);
+        model.targets = std::move(frozen.targets);
+        model.checks = std::move(frozen.checks);
+        model.fields = fields_;
+        model.family = family.id;
+        if (clusters_ && !std::holds_alternative<Clusters>(rule))
+            model.evidence.clusterAgreement = clusters_->Agreement(sample_, probe->data, *fields_);
+        if (model.targets.empty())
         {
-            const Column column = Measure(predictor->field, predictor->presence, rows_);
-            model.predictor = Predict(*fit, column, rows_);
-            if (model.predictor && rows_.size() >= 8)
-                model.merit += 180 * model.predictor->gain;
+            model.evidence.reasons.push_back("NO_INDEPENDENT_TARGET");
+            if (plan_.info.phasePeriod)
+                model.evidence.reasons.push_back("FRAMING_PHASE_CONTROL");
         }
-        model.family = family;
         for (std::size_t i = 0; i < plan_.info.ruleIds.size(); ++i)
             if (model.mask & (1ull << i))
                 model.evidence.ruleIds.push_back(plan_.info.ruleIds[i]);
         return std::move(model);
     }
 
-    std::vector<TypeModel> Freeze(std::vector<Family*>& order)
+    std::vector<TypeModel> Freeze(const std::vector<Family*>& order)
     {
         std::vector<TypeModel> models;
-        // Compare alternative encodings exactly on the full replay.
-        // Give the leading partition enough trials for competing offsets,
-        // masks and both integer byte orders.
-        if (order.size() > 6)
-        {
-            summary_.Limit("TYPE_PARTITIONS");
-            PreserveLength(order, 6);
-        }
-        std::vector<std::pair<Family*, std::size_t>> schedule;
+        std::vector<std::pair<const Family*, std::size_t>> schedule;
         for (std::size_t round = 0; round < 24; ++round)
-        {
-            for (Family* family : order)
-            {
+            for (const Family* family : order)
                 if (round < family->rules.size())
                     schedule.emplace_back(family, round);
-            }
-        }
-        if (!order.empty())
+        std::set<std::size_t> reserved;
+        std::vector<std::pair<const Family*, std::size_t>> priority;
+        std::vector<std::pair<const Family*, std::size_t>> remaining;
+        for (const auto& [family, index] : schedule)
         {
-            std::ranges::stable_partition(schedule,
-                                          [&](const std::pair<Family*, std::size_t>& entry)
-                                          {
-                                              return (entry.first == order.front() && entry.second < 8) ||
-                                                     std::holds_alternative<LengthGroup>(
-                                                         entry.first->rules[entry.second].rule);
-                                          });
+            const TypeRule& rule = family->rules[index].rule;
+            const bool firstMethod = reserved.insert(rule.index()).second;
+            const bool joint = std::holds_alternative<CompositeRule>(rule) &&
+                               std::ranges::any_of(family->rules, [](const Proposal& other)
+                                                   { return std::holds_alternative<Hierarchy>(other.rule); });
+            if (!index || firstMethod || joint || (family == order.front() && index < 10))
+                priority.emplace_back(family, index);
+            else
+                remaining.emplace_back(family, index);
         }
-        for (const auto& [family, round] : schedule)
+        priority.append_range(remaining);
+        for (const auto& [family, index] : priority)
         {
+            if (stop_.stop_requested())
+                return {};
             if (models.size() >= MessageBudget::TypeRules)
             {
                 summary_.Limit("TYPE_VERIFICATION");
-                return models;
+                diagnostics_.Record("FREEZE", "NOT_EVALUATED", "TYPE_VERIFICATION", family->rules[index].rule);
+                continue;
             }
-            if (stop_.stop_requested())
-                return {};
-            std::optional<TypeModel> model = FreezeOne(family->rules[round], family->id);
+            std::optional<TypeModel> model = FreezeOne(*family, index);
             if (!model)
                 continue;
             model->evidence.trial = models.size() + 1;
@@ -659,20 +594,27 @@ private:
     }
 
     const ReplayPlan& plan_;
-    std::span<const MessageRecord> rows_;
+    Rows rows_;
     Summary& summary_;
+    Diagnostics& diagnostics_;
     std::stop_token stop_;
+    std::shared_ptr<const FieldAnalysis> fields_;
     std::vector<MessageRecord> sample_;
-    std::vector<Column> columns_;
+    std::vector<FeatureColumn> columns_;
+    std::optional<ClusterTraining> clusters_;
     std::map<Signature, Family> families_;
 };
 } // namespace
 
-std::vector<TypeModel> Discover(const ReplayPlan& plan, std::span<const MessageRecord> rows,
-                                boundary::SearchSummary& summary, std::stop_token stop)
+std::vector<TypeModel> Discover(const ReplayPlan& plan, Rows rows, boundary::SearchSummary& summary,
+                                std::stop_token stop, Diagnostics* diagnostics)
 {
     if (rows.size() < 3)
         return {};
-    return Discovery(plan, rows, summary, stop).Run();
+    Diagnostics local;
+    Diagnostics& report = diagnostics ? *diagnostics : local;
+    report.scopeId = plan.info.id;
+    FramingRoles(plan, rows, report);
+    return Discovery(plan, rows, summary, report, stop).Run();
 }
 } // namespace protolens::analysis::message::type

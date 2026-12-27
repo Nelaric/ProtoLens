@@ -178,9 +178,17 @@ private:
         Write(data);
         const relation::RelationReport report = analysis_.AnalyzeRelation({input_}).value();
         Check(report.status == MessageStatus::Candidates);
+        for (const ScopeInfo& scope : report.types.scopes)
+        {
+            auto local = report.types.hypotheses |
+                         std::views::filter([&](const type::TypeHypothesis& h) { return h.scopeId == scope.id; });
+            Check(std::ranges::is_sorted(local, {}, [](const type::TypeHypothesis& h)
+                                         { return std::pair{h.support, -h.validation.independentGain}; }));
+        }
         Check(report.types.scopes.front().records == 512 && report.types.scopes.front().validation == 128);
         const type::TypeHypothesis& h = report.types.hypotheses.front();
-        Check(h.partitionSupport == Support::Strong && h.validation.predictions.Gain() == 0.5);
+        Check(h.partitionSupport == Support::Supported && h.validation.predictions.Gain() == 0.5);
+        Check(h.validation.independentTargets == 1 && h.validation.permutation.adjustedP.value_or(1) <= 0.05);
         Check(std::ranges::any_of(h.types.front().examples, &type::TypeExample::validation));
         bool paired = false;
         for (const relation::Relationship& link : report.relationships)

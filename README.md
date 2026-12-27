@@ -62,7 +62,7 @@ mcpp run -q -- help message type
 mcpp run -q -- help message relation
 ```
 
-无参数、`help`、`-h` 和 `--help` 均显示帮助。`version`、`-V` 和 `--version` 均输出 `ProtoLens v0.2.1`。
+无参数、`help`、`-h` 和 `--help` 均显示帮助。`version`、`-V` 和 `--version` 均输出 `ProtoLens v0.3.0`。
 
 全局选项 `-j N` 或 `--threads N` 设置所有任务共享的工作线程总数。也可写成 `-j8` 或 `--threads=8`。每次调用只能指定一次，取值为正整数。默认将逻辑处理器数乘以 0.9 后向下取整，至少使用 1 个工作线程。例如，32 个逻辑处理器默认使用 28 个工作线程。
 
@@ -144,10 +144,13 @@ JSON 的 `hypotheses[].nested_structures` 通过 `parent_rule_id` 关联到当�
 mcpp run -q -- message type stream.bin
 mcpp run -q -- message relation stream.bin
 mcpp run -q -- -j4 message type stream.bin --format=json
+mcpp run -q -- message type stream.bin --validate second.bin --context capture.jsonl
 mcpp run -q -- message relation stream.bin -o relations.json
 ```
 
-两个命令共用 `boundary` 的 `--max-period`、`--format` 和 `-o` 约定。`--max-period` 只影响定长边界搜索。默认不写文件。报告可能包含原始报文、类型值和关联键，分享前请检查内容。
+两个命令共用 `boundary` 的 `--max-period`、`--format` 和 `-o` 约定。`--max-period` 只影响定长边界搜索。可重复使用 `--validate` 用其他文件复核主文件冻结的类型规则，用 `--context` 提供会话、来源和子区域。默认不写文件。报告可能包含原始报文、采集标签、类型值和关联键，分享前请检查内容。
+
+先看 `conclusion` 和 `search.status`。类型分析可以明确返回 `NO_TYPE_EVIDENCE`。搜索受限时，`SEARCH_INCOMPLETE` 与当前证据结论并列。查看 [类型判别和验证说明](Docs/Modules/Message/README.zh-CN.md#类型判别)，可以追踪字段依赖、层级分组、结构差异、置换检验、类型转换和候选淘汰原因。
 
 #### 为什么相邻报文不一定配对
 

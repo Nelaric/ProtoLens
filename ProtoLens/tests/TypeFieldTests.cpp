@@ -108,7 +108,10 @@ void Equivalent()
     const std::vector<TypeHypothesis> groups = Analyze(rows);
     Check(!groups.empty());
     const TypeHypothesis& h = groups.front();
-    Check(h.partitionSupport == Support::Strong && h.support == Support::Strong);
+    // One independent target can support the split, but cannot establish
+    // the stronger two-source claim.
+    Check(h.partitionSupport == Support::Supported && h.support == Support::Supported);
+    Check(h.validation.independentTargets == 1 && h.validation.permutation.adjustedP.value_or(1) <= 0.05);
     Check(Has(h, {Anchor::RecordStart, 0}));
     Check(Has(h, {Anchor::RecordStart, 0, Encoding::UInt8, 0x80}));
     Check(Has(h, {Anchor::RecordStart, 0, Encoding::UInt16LE}));
@@ -117,6 +120,12 @@ void Equivalent()
     Check(h.validation.predictions.Gain() == 0.5);
     Check(h.validation.permutationRate == 0.5 && h.validation.shiftedTrials > 0);
     Check(Analyze(rows, Support::Weak).front().support == Support::Weak);
+    rows.clear();
+    for (unsigned i = 0; i < 256; ++i)
+        Append(rows, {i % 2 ? 0x90u : 0x10u, 0u, i % 2 ? 0x41u : 0xb3u, i, i % 2 ? 0x67u : 0x2au});
+    const std::vector<TypeHypothesis> corroborated = Analyze(rows);
+    Check(!corroborated.empty() && corroborated.front().support == Support::Strong);
+    Check(corroborated.front().validation.independentTargets >= 2);
 }
 
 void Variable()
@@ -138,9 +147,13 @@ void Variable()
             row.symbols[1].rules = 0;
     }
     const std::vector<TypeHypothesis> groups = Analyze(rows);
-    Check(std::ranges::any_of(
-        groups, [](const TypeHypothesis& h)
-        { return Has(h, {Anchor::FieldEnd, 0}) && h.types.size() == 2 && h.partitionSupport == Support::Strong; }));
+    Check(std::ranges::any_of(groups,
+                              [](const TypeHypothesis& h)
+                              {
+                                  // The final byte is an exact copy plus 90, so it is not a witness.
+                                  return Has(h, {Anchor::FieldEnd, 0}) && h.types.size() == 2 &&
+                                         h.partitionSupport == Support::Weak;
+                              }));
     rows.clear();
     for (unsigned i = 0; i < 256; ++i)
     {

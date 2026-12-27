@@ -99,12 +99,39 @@ Reading MessageRecord::Read(Field field) const noexcept
     if (result.status != RecordStatus::Complete)
         return {FieldState::Invalid};
     const std::uint32_t value = field.encoding == Encoding::UInt8 ? result.value & field.mask : result.value;
-    return {FieldState::Known, value, result.width, range, valid};
+    return {FieldState::Known, value, result.width, range, valid, pos};
 }
 
 std::string MessageRecord::Preview() const
 {
     return boundary::WireBytes::Hex(std::span(wire).first(std::min<std::size_t>(wire.size(), 32)));
+}
+
+bool ValidUtf8(std::string_view text) noexcept
+{
+    for (std::size_t i = 0; i < text.size();)
+    {
+        const unsigned char lead = static_cast<unsigned char>(text[i++]);
+        if (lead < 128)
+            continue;
+        if (lead < 0xc2 || lead > 0xf4)
+            return false;
+        const unsigned extra = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+        if (text.size() - i < extra)
+            return false;
+        unsigned value = lead & (0x3fu >> extra);
+        for (unsigned j = 0; j < extra; ++j)
+        {
+            const unsigned char byte = static_cast<unsigned char>(text[i++]);
+            if ((byte & 0xc0) != 0x80)
+                return false;
+            value = (value << 6) | (byte & 0x3f);
+        }
+        if ((extra == 2 && value < 0x800) || (extra == 3 && value < 0x10000) || (value >= 0xd800 && value <= 0xdfff) ||
+            value > 0x10ffff)
+            return false;
+    }
+    return true;
 }
 
 std::vector<Field> FieldPositions(std::span<const MessageRecord> records)

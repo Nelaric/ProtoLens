@@ -11,6 +11,7 @@ import protolens.analysis.message.record;
 import protolens.analysis.message.boundary.report;
 import protolens.analysis.message.boundary.hypothesis;
 import protolens.analysis.message.boundary.rule;
+import protolens.analysis.message.boundary.fixed.period;
 import protolens.analysis.message.boundary.scope;
 import protolens.analysis.message.boundary.candidate;
 
@@ -76,6 +77,72 @@ std::vector<std::size_t> SelectRoots(const BoundaryReport& report)
     return roots;
 }
 
+// A small fixed stride can split each real message into a repeated
+// sequence of header, content and padding. Use only discovery spans
+// from an independently supported coarser parser to nominate a control.
+std::uint32_t PhasePeriod(const BoundaryReport& report, ReplayPlan& view)
+{
+    const FixedLengthRule* fixed = std::get_if<FixedLengthRule>(&view.rules.front());
+    if (!fixed)
+    {
+        // A length parser can alternate between a long block spanning
+        // many fixed messages and a short fragment of the last one.
+        // Test the competing wire phase before crediting length gain.
+        const LengthStatistics& sizes = view.group->region.lengths;
+        for (const PeriodResult& period : report.fixed.periods)
+        {
+            if (period.evidence != PeriodEvidence::Distributed || period.period > 256 || period.global.gain < 0.1 ||
+                sizes.minimum >= period.period || sizes.maximum < 4ull * period.period)
+                continue;
+            view.info.wirePhase = true;
+            return period.period;
+        }
+        return 0;
+    }
+    if (!fixed->length)
+        return 0;
+    for (const FramingHypothesis& other : report.hypotheses)
+    {
+        if (&other == view.group || other.rules.empty() || other.BestRule().support == Support::Weak ||
+            other.BestRule().support > view.info.support || other.Coverage(report.sizeBytes) < 0.9 ||
+            std::holds_alternative<FixedObservation>(other.BestRule().detail))
+            continue;
+        std::map<std::uint64_t, std::size_t> lengths;
+        std::size_t total = 0;
+        const auto observe = [&](ByteRange range)
+        {
+            if (range.end <= view.info.validationStart)
+            {
+                ++lengths[range.Size()];
+                ++total;
+            }
+        };
+        for (ByteRange range : other.region.samples)
+            observe(range);
+        if (!total)
+            for (const RecordObservation& sample : other.region.records)
+                observe(sample.range);
+        for (const auto& [length, count] : lengths)
+            if (count >= 4 && count * 4 >= total * 3 && length > fixed->length && length % fixed->length == 0 &&
+                length / fixed->length <= 32)
+                return static_cast<std::uint32_t>(length / fixed->length);
+    }
+    // An independently observed distributed period can also expose an
+    // aliased fixed subdivision when there is no delimiter hypothesis.
+    const auto observed = std::ranges::find(report.fixed.periods, fixed->length, &PeriodResult::period);
+    if (observed == report.fixed.periods.end())
+        return 0;
+    for (const PeriodResult& period : report.fixed.periods)
+    {
+        if (period.evidence != PeriodEvidence::Distributed || period.period % fixed->length ||
+            period.period <= fixed->length || period.period / fixed->length > 32)
+            continue;
+        if (period.global.gain > observed->global.gain + 0.05)
+            return period.period / fixed->length;
+    }
+    return 0;
+}
+
 class PlanBuilder final
 {
 public:
@@ -130,6 +197,7 @@ public:
             for (ReplayPlan& view : views)
             {
                 view.info.id = plans_.size() + 1;
+                view.info.phasePeriod = PhasePeriod(report_, view);
                 plans_.push_back(view);
                 Descend(view, group.nested);
             }
@@ -156,6 +224,8 @@ private:
             plan.path = parent.path;
             plan.path.push_back(&child);
             plan.info = parent.info;
+            plan.info.phasePeriod = 0;
+            plan.info.wirePhase = false;
             plan.info.id = plans_.size() + 1;
             plan.info.parentId = parent.info.id;
             plan.info.parentRule = child.parentRule;

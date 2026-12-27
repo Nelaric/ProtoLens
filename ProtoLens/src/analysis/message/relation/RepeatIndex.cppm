@@ -57,7 +57,7 @@ private:
     std::vector<std::byte> left_;      ///< Read block.
     std::vector<std::byte> right_;     ///< Comparison block.
     std::deque<Entry> recent_;         ///< At most two horizons.
-    ByteRange parent_{};               ///< Sequence boundary.
+    SequenceKey sequence_{};           ///< Sequence boundary.
     bool validation_ = false;          ///< Data split.
 };
 } // namespace protolens::analysis::message::relation

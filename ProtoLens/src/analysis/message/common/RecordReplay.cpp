@@ -9,6 +9,8 @@ module protolens.analysis.message.replay;
 import std;
 import protolens.core.task;
 import protolens.analysis.message.record;
+import protolens.analysis.message.capture;
+import protolens.analysis.message.boundary.candidate;
 import protolens.analysis.message.boundary.input;
 import protolens.analysis.message.boundary.cursor;
 import protolens.analysis.message.boundary.rule;
@@ -209,6 +211,42 @@ MessageRecord Project(const Source& source, const CompletedRecord& record, std::
     return row;
 }
 
+/**
+ * @brief Measure children in both passes with one frozen
+ * layout. A failed partition is unavailable, never an observed zero.
+ */
+void MeasureNested(MessageRecord& row, const ReplayPlan& plan, const PayloadView& view, ByteRange range)
+{
+    const std::vector<NestedStructure>& children = plan.path.empty() ? plan.group->nested : plan.path.back()->children;
+    for (const NestedStructure& child : children)
+    {
+        const auto found = std::ranges::find(plan.info.ruleIds, child.parentRule);
+        if (found == plan.info.ruleIds.end())
+            continue;
+        const std::size_t index = found - plan.info.ruleIds.begin();
+        const std::optional<PayloadView> payload =
+            PayloadView::Interior(view, range, plan.rules.at(index), child.layout);
+        if (!payload)
+            return;
+        std::vector<CompletedRecord> records;
+        if (payload->Partition(child.rule, records) == RecordStatus::Complete)
+        {
+            row.nested = NestedObservation{payload->ToRawRange({0, payload->Bytes().size()}),
+                                           static_cast<std::uint32_t>(records.size()), 1ull << index};
+            std::uint64_t layout = 0;
+            for (const CompletedRecord& record : records | std::views::take(4))
+            {
+                const std::uint64_t size = record.range.Size() - record.overhead;
+                if (size > 65535)
+                    return;
+                layout = (layout << 16) | size;
+            }
+            row.nested->layout = layout;
+        }
+        return;
+    }
+}
+
 /// Recover a crossing record only after its final core has confirmed it.
 class RootReplay final
 {
@@ -221,15 +259,16 @@ public:
     Result<std::uint64_t> Run(std::stop_token stop, std::uint32_t blockSize)
     {
         const FramingRegion& region = plan_.group->region;
-        std::uint64_t next = region.prefix.end;
-        const std::uint64_t limit = region.range.end;
+        std::uint64_t next = plan_.file ? 0 : region.prefix.end;
+        const std::uint64_t limit = plan_.file ? input_.Size() : region.range.end;
+        const std::uint64_t end = plan_.file ? limit : region.suffix.begin;
         const ScanLayout layout(limit - next, blockSize, 0, FieldLookahead + 1);
         const std::uint64_t origin = next;
         RecordCursor cursor(plan_.rules.front());
         std::optional<CompletedRecord> pending;
         std::vector<std::byte> bytes;
         std::uint64_t count = 0;
-        for (std::uint64_t i = 0; i < layout.BlockCount() && next < region.suffix.begin; ++i)
+        for (std::uint64_t i = 0; i < layout.BlockCount() && next < end; ++i)
         {
             if (stop.stop_requested())
                 return std::unexpected(Error::From(TaskCancelled{}));
@@ -239,7 +278,7 @@ public:
             if (!read)
                 return std::unexpected(read.error());
             const BlockView block{bytes, origin + spec.read.begin, origin + spec.core.end, limit};
-            while (next < block.end && next < region.suffix.begin)
+            while (next < block.end && next < end)
             {
                 if ((count & 1023) == 0 && stop.stop_requested())
                     return std::unexpected(Error::From(TaskCancelled{}));
@@ -250,7 +289,7 @@ public:
                         break;
                     const CompletedRecord* complete = std::get_if<CompletedRecord>(&step);
                     if (!complete || complete->range.begin != next || complete->range.end <= next ||
-                        complete->range.end > region.suffix.begin)
+                        complete->range.end > end)
                         return Failure();
                     pending = *complete;
                 }
@@ -265,7 +304,7 @@ public:
                 pending.reset();
             }
         }
-        if (next != region.suffix.begin || count != region.lengths.count || next - origin != region.lengths.total)
+        if (next != end || (!plan_.file && (count != region.lengths.count || next - origin != region.lengths.total)))
             return Failure();
         return count;
     }
@@ -359,12 +398,18 @@ private:
                     return std::unexpected(result.error());
             }
         }
+        if (!plan_.group->nested.empty() && range.Size() <= 1024 * 1024 && nested_.TryConsumeNestedBytes(range.Size()))
+        {
+            const PayloadView view(std::vector<std::byte>(bytes.begin(), bytes.end()), range.begin);
+            MeasureNested(row, plan_, view, {0, range.Size()});
+        }
         return visitor_(row, nullptr);
     }
 
     const InputFile& input_;
     const ReplayPlan& plan_;
     const RecordVisitor& visitor_;
+    AnalysisBudget nested_;
     std::vector<std::byte> crossing_;
     std::array<std::byte, MessageBudget::Tail> tail_{};
 };
@@ -425,6 +470,7 @@ private:
         const bool terminal = level + 1 == plan_.path.size();
         const std::span<const FramingRule> rules =
             terminal ? std::span<const FramingRule>(plan_.rules) : std::span<const FramingRule>(&child.rule, 1);
+        std::uint32_t sibling = 0;
         for (const CompletedRecord& record : records)
         {
             if (stop_.stop_requested())
@@ -433,10 +479,12 @@ private:
             const Source source{payload.Bytes().subspan(record.range.begin, record.range.Size()),
                                 std::span(wire_).subspan(raw.begin - origin_, raw.Size()), raw, &payload,
                                 record.range.begin};
-            const MessageRecord row =
-                Project(source, record, rules, terminal ? ++count_ : 0, parent.validation, parent.raw);
+            MessageRecord row = Project(source, record, rules, terminal ? ++count_ : 0, parent.validation, parent.raw);
+            row.sibling = ++sibling;
             if (terminal)
             {
+                if (!child.children.empty())
+                    MeasureNested(row, plan_, payload, record.range);
                 if (!visitor_(row, &parent))
                     return false;
                 continue;
@@ -458,13 +506,88 @@ private:
     std::uint64_t count_ = 0;
     std::vector<std::byte> wire_;
 };
+bool Included(const ReplayPlan& plan, const RecordContext& context)
+{
+    const std::string& dimension = plan.info.dimension;
+    if (dimension.empty())
+        return true;
+    const std::uint32_t key = dimension == "SESSION"     ? context.session
+                              : dimension == "SOURCE"    ? context.source
+                              : dimension == "DIRECTION" ? context.direction
+                              : dimension == "PROTOCOL"  ? context.protocol
+                                                         : context.region;
+    return key && plan.capture->labels.at(key) == plan.info.category;
+}
+
+void MapRule(MessageRecord& row, std::size_t bit)
+{
+    row.rules <<= bit;
+    row.fieldRules <<= bit;
+    row.payloadRules <<= bit;
+    if (row.nested)
+        row.nested->rules <<= bit;
+    for (Symbol& symbol : row.symbols)
+        symbol.rules <<= bit;
+    for (Symbol& symbol : row.interior)
+        symbol.rules <<= bit;
+}
+
+/**
+ * @brief Reconstruct independent parent ranges on another capture. Neither
+ * sample offsets nor expected record totals transfer across files.
+ */
+Result<std::uint64_t> ExternalChildren(const InputFile& input, const ReplayPlan& plan, const RecordVisitor& visitor,
+                                       std::stop_token stop, std::uint32_t blockSize)
+{
+    ReplayPlan outer = plan;
+    const std::size_t parentId = plan.path.front()->parentRule;
+    outer.path.clear();
+    outer.info.ruleIds = {parentId};
+    outer.rules = {outer.group->rules.at(parentId - 1).Rule()};
+    ReplayPlan child = plan;
+    child.parents.clear();
+    AnalysisBudget budget;
+    const RecordVisitor collect = [&](const MessageRecord& row, const MessageRecord*)
+    {
+        if (child.parents.size() < AnalysisBudget::Samples && row.raw.Size() <= 1024 * 1024 &&
+            budget.TryConsumeNestedBytes(row.raw.Size()))
+            child.parents.push_back(row.raw);
+        return true;
+    };
+    const Result<std::uint64_t> count = RootReplay(input, outer, collect).Run(stop, blockSize);
+    if (!count)
+        return count;
+    return ChildReplay(input, child, visitor, stop).Run();
+}
 } // namespace
 
 Result<std::uint64_t> RecordReplay::Visit(const RecordVisitor& visitor, std::stop_token stop,
                                           std::uint32_t blockSize) const
 {
-    if (!plan_.path.empty())
-        return ChildReplay(input_, plan_, visitor, stop).Run();
-    return RootReplay(input_, plan_, visitor).Run(stop, blockSize);
+    std::uint64_t selected = 0;
+    const RecordVisitor annotated = [&](const MessageRecord& source, const MessageRecord* parent)
+    {
+        const RecordContext context = plan_.capture->Find(plan_.file, source.raw);
+        if (!Included(plan_, context))
+            return true;
+        ++selected;
+        MessageRecord row = source;
+        row.context = context;
+        if (plan_.file)
+            MapRule(row, plan_.ruleBit);
+        return visitor(row, parent);
+    };
+    const bool decorate = plan_.capture && (plan_.file || !plan_.capture->intervals.front().empty());
+    const RecordVisitor& visit = decorate ? annotated : visitor;
+    Result<std::uint64_t> count;
+    if (plan_.path.empty())
+        count = RootReplay(input_, plan_, visit).Run(stop, blockSize);
+    else if (plan_.file)
+        count = ExternalChildren(input_, plan_, visit, stop, blockSize);
+    else
+        count = ChildReplay(input_, plan_, visit, stop).Run();
+    if (count && decorate)
+        return selected;
+    return count;
 }
 } // namespace protolens::analysis::message

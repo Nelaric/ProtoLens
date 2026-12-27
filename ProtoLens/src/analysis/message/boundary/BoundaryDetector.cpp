@@ -71,6 +71,11 @@ Result<BoundaryReport> BoundaryDetector::Run(const BoundaryRequest& request) con
     return std::move(framed->report);
 }
 
+Result<BoundaryReport> BoundaryDetector::InspectWindow(const BoundaryRequest& request, const InputFile& input) const
+{
+    return BoundaryAnalysis(engine_, input, request).Execute();
+}
+
 Result<FramedInput> BoundaryDetector::Inspect(const BoundaryRequest& request) const
 {
     if (request.maxPeriod < 2 || request.maxPeriod > 65536)
@@ -82,7 +87,7 @@ Result<FramedInput> BoundaryDetector::Inspect(const BoundaryRequest& request) co
     {
         return std::unexpected(input.error());
     }
-    Result<BoundaryReport> report = BoundaryAnalysis(engine_, *input, request).Execute();
+    Result<BoundaryReport> report = InspectWindow(request, *input);
     if (!report)
     {
         return std::unexpected(report.error());

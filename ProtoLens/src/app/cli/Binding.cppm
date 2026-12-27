@@ -174,6 +174,41 @@ public:
         }
 
         /**
+         * @brief Bind an optional file name with the operand path rules.
+         * @param option Long name and optional short alias.
+         * @param member Destination path on the current options.
+         * @validation Bind rejects repeated or empty paths.
+         * @throws std::invalid_argument For a null member.
+         */
+        void File(Option option, std::filesystem::path TOptions::*member)
+        {
+            RequireMember(member);
+            Add(std::move(option), Kind::Single,
+                [member](TOptions& values, std::string_view text) { return AssignPath(values.*member, text); });
+        }
+
+        /**
+         * @brief Collect multiple nonempty paths in argument order.
+         * @param option Repeatable option spellings.
+         * @param member Destination list on the current options.
+         * @validation Each path must satisfy the operand path rules.
+         * @throws std::invalid_argument For a null member.
+         */
+        void Files(Option option, std::vector<std::filesystem::path> TOptions::*member)
+        {
+            RequireMember(member);
+            Add(std::move(option), Kind::List,
+                [member](TOptions& values, std::string_view text)
+                {
+                    std::filesystem::path path;
+                    if (!AssignPath(path, text))
+                        return false;
+                    (values.*member).push_back(std::move(path));
+                    return true;
+                });
+        }
+
+        /**
          * @brief Reserve -o and --output for a single path.
          * @param member Output path on the current settings.
          * @validation Reject empty paths. Preserve a single dash literally.
@@ -181,9 +216,7 @@ public:
          */
         void Output(std::filesystem::path TOptions::*member)
         {
-            RequireMember(member);
-            Add(Option("output", 'o'), Kind::Single,
-                [member](TOptions& values, std::string_view text) { return AssignPath(values.*member, text); });
+            File(Option("output", 'o'), member);
         }
 
         /**

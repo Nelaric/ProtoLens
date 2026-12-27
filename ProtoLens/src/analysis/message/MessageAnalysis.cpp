@@ -9,8 +9,10 @@ module protolens.analysis.message;
 import std;
 import protolens.analysis.engine;
 import protolens.analysis.message.record;
+import protolens.analysis.message.capture;
 import protolens.analysis.message.replay;
 import protolens.analysis.message.type;
+import protolens.analysis.message.type.evidence;
 import protolens.analysis.message.type.report;
 import protolens.analysis.message.relation;
 import protolens.analysis.message.relation.repeats;
@@ -35,6 +37,7 @@ struct ScopeResult
 {
     ScopeInfo info;
     SearchSummary types;
+    Diagnostics diagnostics;
     SearchSummary relations;
     std::vector<TypeHypothesis> partitions;
     std::vector<Relationship> links;
@@ -107,6 +110,58 @@ public:
     }
 
 private:
+    Result<void> ValidateFiles(TypeVerifier& verifier, std::span<const TypeModel> models, std::stop_token stop) const
+    {
+        const CaptureContext& capture = *plan_.capture;
+        std::set<std::size_t> required;
+        for (const TypeModel& model : models)
+            required.insert(model.ValidationRule());
+        for (std::size_t i = 0; i < capture.validation.size(); ++i)
+        {
+            for (const std::size_t bit : required)
+            {
+                if (stop.stop_requested())
+                    return std::unexpected(Error::From(TaskCancelled{}));
+                ReplayPlan frozen = plan_;
+                frozen.file = static_cast<std::uint32_t>(i + 1);
+                frozen.ruleBit = bit;
+                frozen.info.validationStart = 0;
+                frozen.rules = {plan_.rules.at(bit)};
+                frozen.info.ruleIds = {plan_.info.ruleIds.at(bit)};
+                const RecordReplay replay(capture.validation[i], frozen);
+                std::vector<MessageRecord> sample;
+                std::size_t bytes = 0;
+                const auto collect = [&](const MessageRecord& row, const MessageRecord*)
+                {
+                    const std::size_t size = sizeof(MessageRecord) + row.wire.size() + row.logical.size() +
+                                             row.interior.size() * sizeof(Symbol);
+                    if (sample.size() < MessageBudget::Samples && size <= sampleBytes_ - bytes)
+                    {
+                        sample.push_back(row);
+                        bytes += size;
+                    }
+                    else
+                        slot_.types.Limit("VALIDATION_SAMPLE");
+                    // Continue checking every cut even after sampling stops.
+                    return true;
+                };
+                const Result<std::uint64_t> count = replay.Visit(collect, stop);
+                std::string_view status = "UNAVAILABLE";
+                if (!count)
+                {
+                    if (count.error().As<BoundaryFailure>() != BoundaryFailure::Replay)
+                        return std::unexpected(count.error());
+                    sample.clear();
+                    status = "FRAMING_MISMATCH";
+                }
+                else if (!*count && plan_.info.dimension.empty())
+                    status = capture.validation[i].Size() ? "FRAMING_MISMATCH" : "INSUFFICIENT_DATA";
+                verifier.Validate(capture.names[i + 1], sample, status, bit);
+            }
+        }
+        return {};
+    }
+
     Result<void> Execute(std::stop_token stop) const override
     {
         const RecordReplay replay(input_, plan_);
@@ -133,10 +188,11 @@ private:
             return std::unexpected(sampled.error());
         slot_.info.sampled = training.size();
         slot_.types.sampled = training.size();
-        const std::vector<TypeModel> models = Discover(plan_, training, slot_.types, stop);
+        slot_.diagnostics.scopeId = plan_.info.id;
+        const std::vector<TypeModel> models = Discover(plan_, training, slot_.types, stop, &slot_.diagnostics);
         if (!models.empty())
             slot_.primary = models.front();
-        TypeVerifier verifier(plan_, models);
+        TypeVerifier verifier(plan_, models, &slot_.diagnostics, stop);
         std::optional<RelationDetector> relations;
         if (relations_)
         {
@@ -185,8 +241,15 @@ private:
         if (stop.stop_requested())
             return std::unexpected(Error::From(TaskCancelled{}));
         profiles.Finish();
+        const Result<void> checked = ValidateFiles(verifier, models, stop);
+        if (!checked)
+            return checked;
         slot_.info.records = *count;
         slot_.partitions = std::move(verifier).Finish(slot_.types);
+        if (stop.stop_requested())
+            return std::unexpected(Error::From(TaskCancelled{}));
+        slot_.diagnostics.conclusion = Conclude(slot_.partitions, slot_.info);
+        slot_.diagnostics.limits = slot_.types.limits;
         if (relations)
             slot_.links = std::move(*relations).Finish(slot_.relations);
         return {};
@@ -260,29 +323,64 @@ void PublishLinks(RelationReport& report, ScopeResult& slot, const ScopeResult* 
     }
 }
 
+// Local messages and children have their own conclusions. A supported
+// child grammar cannot establish a type for its outer envelope.
+Conclusion Overall(const TypeReport& report)
+{
+    for (const TypeHypothesis& h : report.hypotheses)
+    {
+        const ScopeInfo& scope = report.scopes.at(h.scopeId - 1);
+        if (!scope.local && !scope.parentId && scope.dimension.empty() && h.support != Support::Weak)
+            return report.diagnostics.at(scope.id - 1).conclusion;
+    }
+    Conclusion result = Conclusion::InsufficientData;
+    for (const ScopeInfo& scope : report.scopes)
+    {
+        if (scope.local || scope.parentId || !scope.dimension.empty())
+            continue;
+        const Conclusion local = report.diagnostics.at(scope.id - 1).conclusion;
+        if (local == Conclusion::Candidates ||
+            (result == Conclusion::InsufficientData && local == Conclusion::NoTypeEvidence))
+            result = local;
+    }
+    return result;
+}
+
 Result<RelationReport> Analyze(const AnalysisEngine& engine, const MessageRequest& request, bool includeRelations)
 {
-    Result<FramedInput> input = BoundaryDetector(engine).Inspect(request);
+    const BoundaryDetector detector(engine);
+    Result<FramedInput> input = detector.Inspect({request.input, request.maxPeriod});
     if (!input)
         return std::unexpected(input.error());
     RelationReport report{};
     TypeReport& types = report.types;
     types.boundary = std::move(input->report);
-    const std::vector<ReplayPlan> plans = ReplayPlan::Select(types.boundary, types.search);
+    const Result<CaptureContext> capture =
+        CaptureContext::Open(request.input, input->input.Size(), request.validate, request.context);
+    if (!capture)
+        return std::unexpected(capture.error());
+    types.files = capture->names;
+    for (const std::vector<CaptureInterval>& ranges : capture->intervals)
+        types.contextRanges.push_back(ranges.size());
+    const Result<std::vector<ReplayPlan>> selected =
+        ReplayPlan::WithContext(types.boundary, types.search, *capture, detector, input->input);
+    if (!selected)
+        return std::unexpected(selected.error());
+    const std::vector<ReplayPlan>& plans = *selected;
     std::vector<ScopeResult> slots(plans.size());
     if (!plans.empty())
     {
         TaskPlan graph;
         std::map<std::size_t, std::optional<TaskHandle>> lanes;
         for (const ReplayPlan& plan : plans)
-            lanes.try_emplace(plan.info.boundaryId);
+            lanes.try_emplace((plan.info.boundaryId - 1) % MessageBudget::Groups);
         // Allocate the discovery allowance by logical lane, never by
         // thread count or completion order. Children reuse a released slot.
         const std::size_t share = MessageBudget::Bytes / lanes.size();
         for (const ReplayPlan& plan : plans)
         {
             const std::size_t parent = plan.info.parentId;
-            std::optional<TaskHandle>& lane = lanes.at(plan.info.boundaryId);
+            std::optional<TaskHandle>& lane = lanes.at((plan.info.boundaryId - 1) % MessageBudget::Groups);
             // Process descendants in preorder on the same lane to bound
             // simultaneous samples regardless of pool size or tree depth.
             const std::span<const TaskHandle> before =
@@ -294,7 +392,7 @@ Result<RelationReport> Analyze(const AnalysisEngine& engine, const MessageReques
         if (!result)
             return std::unexpected(result.error());
     }
-    if (!input->input.Unchanged())
+    if (!input->input.Unchanged() || !capture->Unchanged())
         return std::unexpected(Error::From(BoundaryFailure::Changed));
     bool globalTypes = false;
     bool globalRelations = false;
@@ -303,9 +401,10 @@ Result<RelationReport> Analyze(const AnalysisEngine& engine, const MessageReques
         Merge(types.search, slot.types);
         Merge(report.search, slot.relations);
         types.scopes.push_back(slot.info);
+        types.diagnostics.push_back(std::move(slot.diagnostics));
         for (TypeHypothesis& hypothesis : slot.partitions)
         {
-            globalTypes |= !slot.info.local;
+            globalTypes |= !slot.info.local && !slot.info.parentId;
             types.hypotheses.push_back(std::move(hypothesis));
         }
     }
@@ -318,7 +417,14 @@ Result<RelationReport> Analyze(const AnalysisEngine& engine, const MessageReques
         return std::tuple{info.local, !info.path.empty(), region.lengths.total != types.boundary.sizeBytes, info.id};
     };
     std::ranges::stable_sort(types.hypotheses, {},
-                             [&](const TypeHypothesis& h) { return std::tuple{h.support, scopeOrder(h.scopeId)}; });
+                             [&](const TypeHypothesis& h)
+                             {
+                                 const auto [local, nested, partial, id] = scopeOrder(h.scopeId);
+                                 // Preserve the within-scope ranking used by Conclude. The
+                                 // upstream cap is already reflected in effective support.
+                                 return std::tuple{local || nested, h.support, partial, -h.validation.independentGain,
+                                                   id};
+                             });
     std::size_t typeId = 0;
     for (TypeHypothesis& h : types.hypotheses)
     {
@@ -358,12 +464,13 @@ Result<RelationReport> Analyze(const AnalysisEngine& engine, const MessageReques
         globalRelations |= report.relationships.size() != old && !slot.info.local;
     }
     types.status = Status(types, !types.hypotheses.empty(), globalTypes);
+    types.conclusion = Overall(types);
     report.status = Status(types, !report.relationships.empty(), globalRelations);
     return report;
 }
 } // namespace
 
-Result<boundary::BoundaryReport> MessageAnalysis::AnalyzeBoundary(const MessageRequest& request) const
+Result<boundary::BoundaryReport> MessageAnalysis::AnalyzeBoundary(const boundary::BoundaryRequest& request) const
 {
     return boundary::BoundaryDetector(engine_).Run(request);
 }
