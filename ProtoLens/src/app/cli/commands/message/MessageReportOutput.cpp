@@ -10,9 +10,15 @@ import std;
 import protolens.core.result;
 import protolens.cli.command;
 import protolens.analysis.message.boundary.report;
+import protolens.analysis.message;
 
 namespace protolens::cli
 {
+analysis::message::MessageRequest InferenceOptions::Request() const
+{
+    return {input, static_cast<std::uint32_t>(maxPeriod), validate, context};
+}
+
 std::string MessageOutput::FileName(const std::filesystem::path& path)
 {
     const std::u8string bytes = path.u8string();

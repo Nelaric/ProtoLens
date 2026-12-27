@@ -23,6 +23,15 @@ public:
     [[nodiscard]] static Result<InputFile> Open(const std::filesystem::path& path);
 
     /**
+     * @brief Borrow a bounded view without copying, writing or re-opening.
+     * @param offset First byte relative to this input.
+     * @param length Number of bytes to expose.
+     * @validation Check that the entire interval belongs to this input.
+     * @return Snapshot with local coordinates or a read error.
+     */
+    [[nodiscard]] Result<InputFile> Window(std::uint64_t offset, std::uint64_t length) const;
+
+    /**
      * @brief Query the size used for both plans.
      * @return Stream size in bytes.
      */
@@ -56,7 +65,9 @@ private:
     InputFile(std::filesystem::path path, std::uint64_t size, std::filesystem::file_time_type modified);
 
     std::filesystem::path path_;               ///< Input for all reads.
-    std::uint64_t size_;                       ///< Original byte count.
+    std::uint64_t size_;                       ///< Visible byte count.
+    std::uint64_t fullSize_;                   ///< Physical file size.
+    std::uint64_t start_ = 0;                  ///< Window origin.
     std::filesystem::file_time_type modified_; ///< Original timestamp.
 };
 } // namespace protolens::analysis::message::boundary

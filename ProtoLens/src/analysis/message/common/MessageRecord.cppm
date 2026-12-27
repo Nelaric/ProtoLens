@@ -19,6 +19,7 @@ using boundary::Support;
 /// Deterministic work limits, independent of executor width.
 struct MessageBudget
 {
+    static constexpr std::size_t ContextScopes = 12;       ///< Metadata subsets.
     static constexpr std::size_t Groups = 3;               ///< Boundary groups.
     static constexpr std::size_t Samples = 4096;           ///< Discovery records.
     static constexpr std::size_t Bytes = 16 * 1024 * 1024; ///< Discovery storage.
@@ -28,6 +29,9 @@ struct MessageBudget
     static constexpr std::size_t Keys = 64;                ///< Keys per scope.
     static constexpr std::size_t Distance = 32;            ///< In complete records.
     static constexpr std::size_t Sequence = 8;             ///< Types in a pattern.
+    static constexpr std::size_t Targets = 8;              ///< Independent features.
+    static constexpr std::size_t Permutations = 999;       ///< Randomized controls.
+    static constexpr std::size_t ValidationRows = 512;     ///< Permutation sample.
     static constexpr std::size_t Examples = 3;             ///< Positive examples.
     static constexpr std::size_t Failures = 8;             ///< Negative examples.
     static constexpr std::size_t RepeatBytes = 1024;       ///< Inline comparison width.
@@ -131,6 +135,7 @@ struct Reading
     std::uint32_t width = 0;                ///< Logical octets.
     ByteRange raw{};                        ///< Absolute wire span.
     std::uint64_t rules = 0;                ///< Applicable rule bits.
+    std::uint64_t index = 0;                ///< Logical byte index.
 
     /**
      * @brief Test whether the value can participate in comparisons.
@@ -162,10 +167,46 @@ struct Symbol
     bool known = false;      ///< Has a decoded value.
 };
 
+/// Optional capture provenance. Zero means unavailable for each ID.
+struct RecordContext
+{
+    std::uint32_t file = 0;                 ///< Zero for primary.
+    std::uint32_t session = 0;              ///< Capture session.
+    std::uint32_t source = 0;               ///< Sending endpoint.
+    std::uint32_t direction = 0;            ///< Traffic direction.
+    std::uint32_t protocol = 0;             ///< Protocol family.
+    std::uint32_t region = 0;               ///< Explicit substream.
+    std::optional<std::uint64_t> timestamp; ///< Unix nanoseconds.
+};
+
+/// Sequence membership, independent of changing senders and directions.
+struct SequenceKey
+{
+    std::uint64_t parentBegin = 0; ///< Enclosing message.
+    std::uint64_t parentEnd = 0;   ///< Exclusive endpoint.
+    std::uint32_t file = 0;        ///< Input file index.
+    std::uint32_t session = 0;     ///< Capture session.
+    std::uint32_t protocol = 0;    ///< Protocol family.
+    std::uint32_t region = 0;      ///< Explicit substream.
+
+    /// Match every boundary of a sequence.
+    auto operator<=>(const SequenceKey&) const = default;
+};
+
+/// A successful inner partition using a previously selected framing rule.
+struct NestedObservation
+{
+    ByteRange raw;                       ///< Inner wire span.
+    std::uint32_t count;                 ///< Complete children.
+    std::uint64_t rules;                 ///< Applicable parent bits.
+    std::optional<std::uint64_t> layout; ///< First four child sizes.
+};
+
 /// Owned record features survive the block that contained the header.
 struct MessageRecord
 {
     std::uint64_t ordinal = 0;                 ///< One-based in scope.
+    std::uint32_t sibling = 0;                 ///< One-based within parent.
     ByteRange raw{};                           ///< Absolute half-open span.
     ByteRange parent{};                        ///< Empty at root.
     std::uint64_t length = 0;                  ///< Logical bytes.
@@ -180,11 +221,32 @@ struct MessageRecord
     bool opaque = false;                       ///< Contains unknown bytes.
     /// Logical prefix followed by a non-overlapping suffix.
     std::array<Symbol, MessageBudget::Prefix + MessageBudget::Tail> symbols{};
-    std::vector<Symbol> interior;        ///< Extra payload window.
-    std::vector<std::byte> wire;         ///< Small record or preview.
-    std::vector<std::byte> logical;      ///< Complete small content.
-    std::array<std::byte, 8> wireTail{}; ///< Long row filter.
-    std::uint64_t bodyId = 0;            ///< Verified suffix identity.
+    std::vector<Symbol> interior;            ///< Extra payload window.
+    std::vector<std::byte> wire;             ///< Small record or preview.
+    std::vector<std::byte> logical;          ///< Complete small content.
+    std::array<std::byte, 8> wireTail{};     ///< Long row filter.
+    std::uint64_t bodyId = 0;                ///< Verified suffix identity.
+    RecordContext context;                   ///< Capture labels.
+    std::optional<NestedObservation> nested; ///< Inner partition.
+
+    /**
+     * @brief Identify the sequence used for adjacent observations.
+     * @return File, parent, region, protocol and session identity.
+     */
+    [[nodiscard]] SequenceKey Sequence() const noexcept
+    {
+        return {parent.begin, parent.end, context.file, context.session, context.protocol, context.region};
+    }
+
+    /**
+     * @brief Test adjacency without bridging removed records.
+     * @param previous Earlier observation in the same logical view.
+     * @return True for consecutive ordinals of one sequence.
+     */
+    [[nodiscard]] bool Follows(const MessageRecord& previous) const noexcept
+    {
+        return ordinal == previous.ordinal + 1 && Sequence() == previous.Sequence();
+    }
 
     /**
      * @brief Read a scalar with bounds, knownness and role checks.
@@ -225,7 +287,11 @@ struct ScopeInfo
     Support support = Support::Weak;   ///< Upstream strength.
     bool local = false;                ///< Partial coverage.
     bool periodic = false;             ///< Exact repeated input.
+    std::uint32_t phasePeriod = 0;     ///< Phase-control period.
+    bool wirePhase = false;            ///< Use byte coordinates.
     bool limited = false;              ///< Bounded nested replay.
+    std::string dimension;             ///< Context subset.
+    std::string category;              ///< Its external name.
 };
 
 /// One actionable question, with optional field locations and probe.
@@ -258,6 +324,13 @@ struct Prediction
  * @return Observed rate, zero without opportunities.
  */
 [[nodiscard]] double Rate(std::uint64_t hits, std::uint64_t trials) noexcept;
+
+/**
+ * @brief Validate canonical UTF-8 without accepting surrogate values.
+ * @param text Complete candidate token or context string.
+ * @return True for a sequence of Unicode scalar values.
+ */
+[[nodiscard]] bool ValidUtf8(std::string_view text) noexcept;
 
 /**
  * @brief Enumerate the bounded scalar positions used by both searches.

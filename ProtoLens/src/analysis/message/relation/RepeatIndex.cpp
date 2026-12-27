@@ -40,10 +40,10 @@ Result<void> RepeatIndex::Identify(MessageRecord& row)
 {
     if (row.wire.size() == row.raw.Size())
         return {};
-    if (parent_.begin != row.parent.begin || parent_.end != row.parent.end || validation_ != row.validation)
+    if (sequence_ != row.Sequence() || validation_ != row.validation)
     {
         recent_.clear();
-        parent_ = row.parent;
+        sequence_ = row.Sequence();
         validation_ = row.validation;
     }
     while (!recent_.empty() && row.ordinal - recent_.front().ordinal > 2 * MessageBudget::Distance)

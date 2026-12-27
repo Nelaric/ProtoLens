@@ -7,6 +7,8 @@
 module protolens.cli.commands.message.reports;
 
 import std;
+import protolens.cli.commands.message.evidence;
+import protolens.analysis.message.type.evidence;
 import protolens.analysis.message.record;
 import protolens.analysis.message.boundary.rule;
 import protolens.analysis.message.boundary.hypothesis;
@@ -20,6 +22,7 @@ namespace protolens::cli
 {
 namespace
 {
+using namespace evidence;
 using namespace analysis::message;
 using namespace analysis::message::type;
 using namespace analysis::message::relation;
@@ -35,18 +38,6 @@ std::string_view Name(Support support)
 {
     constexpr std::array names{"STRONG", "SUPPORTED", "WEAK"};
     return names[std::to_underlying(support)];
-}
-
-std::string_view Name(Anchor anchor)
-{
-    constexpr std::array names{"RECORD_START", "FIELD_END", "PAYLOAD_START", "RECORD_END"};
-    return names[std::to_underlying(anchor)];
-}
-
-std::string_view Name(Encoding encoding)
-{
-    constexpr std::array names{"UINT8", "UINT16_LE", "UINT16_BE", "UINT32_LE", "UINT32_BE", "ULEB128"};
-    return names[std::to_underlying(encoding)];
 }
 
 std::string_view Name(Kind kind)
@@ -76,152 +67,9 @@ std::string_view Name(Comparison method)
 
 std::string_view Name(Assignment assignment)
 {
-    constexpr std::array names{"ASSIGNED",      "UNSEEN_VALUE", "MISSING_FIELD",
-                               "UNKNOWN_VALUE", "AMBIGUOUS",    "UNCLASSIFIED"};
+    constexpr std::array names{"ASSIGNED",  "UNSEEN_VALUE", "MISSING_FIELD", "UNKNOWN_VALUE",
+                               "AMBIGUOUS", "UNCLASSIFIED", "NOT_APPLICABLE"};
     return names[std::to_underlying(assignment)];
-}
-
-std::string_view Method(const TypeRule& rule)
-{
-    if (const Field* field = std::get_if<Field>(&rule))
-    {
-        if (field->encoding == Encoding::Uleb128)
-            return "VARINT_FIELD";
-        return field->mask == 255 ? "INTEGER_FIELD" : "BIT_FIELD";
-    }
-    if (std::holds_alternative<CompositeRule>(rule))
-        return "COMPOSITE_FIELD";
-    if (std::holds_alternative<StructuralRule>(rule))
-        return "STRUCTURAL_GROUP";
-    return "LENGTH_GROUP";
-}
-
-std::string Value(const TypeRule& rule, std::uint64_t value)
-{
-    if (std::holds_alternative<CompositeRule>(rule))
-        return std::format("{:02X}/{:02X}", value >> 32, static_cast<std::uint32_t>(value));
-    if (std::holds_alternative<LengthGroup>(rule))
-        return std::format("{} bytes", value);
-    if (std::holds_alternative<StructuralRule>(rule))
-        return std::format("shape {}", value);
-    return std::format("{:02X}", value);
-}
-
-std::string Describe(const Field& field)
-{
-    std::string result = std::format("{} {:+} {}", Name(field.anchor), field.offset, Name(field.encoding));
-    if (field.mask != 255)
-        result += std::format(" mask {:02X}", field.mask);
-    return result;
-}
-
-std::string Describe(const TypeRule& rule)
-{
-    if (const Field* field = std::get_if<Field>(&rule))
-        return Describe(*field);
-    if (const CompositeRule* composite = std::get_if<CompositeRule>(&rule))
-        return Describe(composite->major) + " / " + Describe(composite->minor);
-    if (const StructuralRule* shape = std::get_if<StructuralRule>(&rule))
-    {
-        std::string result;
-        for (const ShapeTerm& term : shape->terms)
-        {
-            if (!result.empty())
-                result += " / ";
-            result += Describe(term.field);
-            result += term.expected ? std::format(" = {:02X}", *term.expected) : " present";
-        }
-        return result;
-    }
-    return "logical length";
-}
-
-/// Each object owns its comma state. Only fixed member names are literal.
-class Json final
-{
-public:
-    explicit Json(std::ostream& out) : out_(out)
-    {
-    }
-
-    template <typename T> void Put(std::string_view name, const T& value)
-    {
-        Key(name);
-        if constexpr (std::convertible_to<const T&, std::string_view>)
-            out_ << '"' << MessageOutput::Escape(value) << '"';
-        else
-            std::print(out_, "{}", value);
-    }
-
-    void Framing(const boundary::FramingRule& rule)
-    {
-        if (!first_)
-            out_ << ',';
-        first_ = false;
-        BoundaryReportWriter::WriteRuleMembers(out_, rule);
-    }
-
-    void Null(std::string_view name)
-    {
-        Key(name);
-        out_ << "null";
-    }
-
-    void Range(std::string_view name, ByteRange range)
-    {
-        Key(name);
-        std::print(out_, "[{},{}]", range.begin, range.end);
-    }
-
-    template <typename TWrite> void Object(std::string_view name, TWrite write)
-    {
-        Key(name);
-        Nested(write);
-    }
-
-    template <typename TRange, typename TWrite> void List(std::string_view name, TRange&& values, TWrite write)
-    {
-        Key(name);
-        out_ << '[';
-        bool first = true;
-        for (const std::ranges::range_value_t<TRange>& value : values)
-        {
-            if (!first)
-                out_ << ',';
-            first = false;
-            Nested([&](Json& item) { write(item, value); });
-        }
-        out_ << ']';
-    }
-
-    template <typename TWrite> void Nested(TWrite write)
-    {
-        out_ << '{';
-        Json child(out_);
-        write(child);
-        out_ << '}';
-    }
-
-private:
-    void Key(std::string_view key)
-    {
-        if (!first_)
-            out_ << ',';
-        first_ = false;
-        out_ << '"' << key << "\":";
-    }
-
-    std::ostream& out_;
-    bool first_ = true;
-};
-
-void Position(Json& object, const Field& field)
-{
-    object.Put("anchor", Name(field.anchor));
-    object.Put("offset", field.offset);
-    object.Put("encoding", Name(field.encoding));
-    if (field.mask != 255)
-        object.Put("mask", std::format("{:02X}", field.mask));
 }
 
 void Questions(Json& object, const std::vector<Question>& questions)
@@ -242,6 +90,7 @@ void Questions(Json& object, const std::vector<Question>& questions)
 
 void Summary(Json& object, const boundary::SearchSummary& search)
 {
+    object.Put("status", search.limits.empty() ? "COMPLETE" : "SEARCH_INCOMPLETE");
     object.Put("tested", search.tested);
     object.Put("shortlisted", search.shortlisted);
     object.Put("sampled_records", search.sampled);
@@ -249,43 +98,6 @@ void Summary(Json& object, const boundary::SearchSummary& search)
     object.Put("rejected", search.rejected);
     object.Put("truncated", !search.limits.empty());
     object.Put("limits", search.limits);
-}
-
-void Evidence(Json& object, const Prediction& p)
-{
-    object.Put("eligible", p.eligible);
-    object.Put("matched", p.matched);
-    object.Put("control_trials", p.controls);
-    object.Put("control_matches", p.background);
-    object.Put("rate", Rate(p.matched, p.eligible));
-    object.Put("background_rate", Rate(p.background, p.controls));
-    object.Put("gain", p.Gain());
-    if (p.background && p.eligible)
-        object.Put("lift", Rate(p.matched, p.eligible) / Rate(p.background, p.controls));
-    else
-        object.Null("lift");
-}
-
-void Selector(Json& object, const TypeRule& rule)
-{
-    object.Put("kind", Method(rule));
-    if (const Field* field = std::get_if<Field>(&rule))
-        Position(object, *field);
-    if (const CompositeRule* pair = std::get_if<CompositeRule>(&rule))
-    {
-        object.Object("major", [&](Json& item) { Position(item, pair->major); });
-        object.Object("minor", [&](Json& item) { Position(item, pair->minor); });
-    }
-    if (const StructuralRule* shape = std::get_if<StructuralRule>(&rule))
-        object.List("terms", shape->terms,
-                    [](Json& item, const ShapeTerm& term)
-                    {
-                        Position(item, term.field);
-                        if (term.expected)
-                            item.Put("equals", *term.expected);
-                        else
-                            item.Put("present", true);
-                    });
 }
 
 void TypeSample(Json& object, const TypeExample& example)
@@ -332,6 +144,7 @@ void TypeGroup(Json& object, const TypeHypothesis& h, const ScopeInfo& scope)
     object.Put("partition_evidence", Name(h.partitionSupport));
     object.Put("evidence", Name(h.support));
     object.Put("record_count", scope.records);
+    Partition(object, h);
     object.Put("classified", h.assignments[0]);
     object.Put("unclassified", scope.records - h.assignments[0]);
     object.Object("assignments",
@@ -346,6 +159,7 @@ void TypeGroup(Json& object, const TypeHypothesis& h, const ScopeInfo& scope)
                 {
                     item.Put("id", ++id);
                     Selector(item, rule.rule);
+                    RuleTests(item, rule);
                     item.Put("boundary_rule_ids", rule.ruleIds);
                     item.Put("evidence", Name(rule.support));
                     item.Put("class_values", rule.values);
@@ -379,6 +193,7 @@ void TypeGroup(Json& object, const TypeHypothesis& h, const ScopeInfo& scope)
                 item.Put("major", type.value >> 32);
                 item.Put("minor", static_cast<std::uint32_t>(type.value));
             }
+            item.Object("order", [&](Json& order) { Order(order, type.order); });
             item.Put("count", type.count);
             item.Put("share", Rate(type.count, scope.records));
             item.Put("validation_records", type.validation);
@@ -419,9 +234,13 @@ void TypeGroup(Json& object, const TypeHypothesis& h, const ScopeInfo& scope)
                       const TypeValidation& v = h.validation;
                       item.Put("records", v.records);
                       item.Put("classified", v.classified);
-                      item.Put("coverage", Rate(v.classified, v.records));
+                      item.Put("coverage", Rate(v.classified, v.applicable));
+                      StructuralTests(item, v);
                       item.Put("stable_regions", v.stableRegions);
-                      item.Put("permutation_rate", v.permutationRate);
+                      if (v.predictions.eligible)
+                          item.Put("permutation_rate", v.permutationRate);
+                      else
+                          item.Null("permutation_rate");
                       item.Put("shifted_trials", v.shiftedTrials);
                       item.Put("shifted_matches", v.shiftedMatches);
                       if (v.witness)
@@ -564,6 +383,20 @@ void Link(Json& object, const Relationship& link, const ScopeInfo& scope)
     Questions(object, link.questions);
 }
 
+void TypeBudget(Json& item)
+{
+    item.Put("boundary_group_limit", MessageBudget::Groups);
+    item.Put("type_rule_limit", MessageBudget::TypeRules);
+    item.Put("type_count_limit", MessageBudget::Classes);
+    item.Put("context_scope_limit", MessageBudget::ContextScopes);
+    item.Put("independent_target_limit", MessageBudget::Targets);
+    item.Put("permutation_row_limit", MessageBudget::ValidationRows);
+    item.Put("decision_example_limit", MessageBudget::Failures);
+    item.Put("sample_limit", MessageBudget::Samples);
+    item.Put("byte_limit", MessageBudget::Bytes);
+    item.Put("profile_sample_limit", 256);
+}
+
 void Context(Json& root, const TypeReport& types, const RelationReport* relations)
 {
     const boundary::BoundaryReport& report = types.boundary;
@@ -574,6 +407,9 @@ void Context(Json& root, const TypeReport& types, const RelationReport* relation
                     item.Put("size_bytes", report.sizeBytes);
                 });
     root.Put("status", Name(relations ? relations->status : types.status));
+    root.Put("conclusion", ConclusionCode(types.conclusion));
+    root.Put("input_files", types.files);
+    root.Put("context_ranges", types.contextRanges);
     root.Object("boundary",
                 [&](Json& item)
                 {
@@ -611,20 +447,21 @@ void Context(Json& root, const TypeReport& types, const RelationReport* relation
                 [&](Json& item)
                 {
                     Summary(item, relations ? relations->search : types.search);
-                    item.Put("boundary_group_limit", MessageBudget::Groups);
-                    item.Put("type_rule_limit", MessageBudget::TypeRules);
-                    item.Put("type_count_limit", MessageBudget::Classes);
-                    item.Put("sample_limit", MessageBudget::Samples);
-                    item.Put("byte_limit", MessageBudget::Bytes);
-                    item.Put("profile_sample_limit", 256);
-                    if (relations)
+                    if (!relations)
                     {
-                        item.Put("maximum_distance", MessageBudget::Distance);
-                        item.Put("key_limit", MessageBudget::Keys);
-                        item.Put("sequence_limit", MessageBudget::Sequence);
-                        item.Put("inline_repeat_bytes", MessageBudget::RepeatBytes);
-                        item.Object("type", [&](Json& sub) { Summary(sub, types.search); });
+                        TypeBudget(item);
+                        return;
                     }
+                    item.Put("maximum_distance", MessageBudget::Distance);
+                    item.Put("key_limit", MessageBudget::Keys);
+                    item.Put("sequence_limit", MessageBudget::Sequence);
+                    item.Put("inline_repeat_bytes", MessageBudget::RepeatBytes);
+                    item.Object("type",
+                                [&](Json& sub)
+                                {
+                                    Summary(sub, types.search);
+                                    TypeBudget(sub);
+                                });
                 });
     root.List("scopes", types.scopes,
               [&](Json& item, const ScopeInfo& scope)
@@ -633,6 +470,13 @@ void Context(Json& root, const TypeReport& types, const RelationReport* relation
                   item.Put("boundary_hypothesis_id", scope.boundaryId);
                   item.Put("rule_ids", scope.ruleIds);
                   item.Put("nested_path", scope.path);
+                  if (!scope.dimension.empty())
+                  {
+                      item.Put("dimension", scope.dimension);
+                      item.Put("category", scope.category);
+                  }
+                  if (scope.id <= types.diagnostics.size())
+                      Audit(item, types.diagnostics[scope.id - 1]);
                   if (scope.parentId)
                   {
                       item.Put("parent_scope_id", scope.parentId);
@@ -659,6 +503,9 @@ void Context(Json& root, const TypeReport& types, const RelationReport* relation
                   item.Put("evidence", Name(scope.support));
                   item.Put("local", scope.local);
                   item.Put("repeated_input", scope.periodic);
+                  item.Put("phase_control_period", scope.phasePeriod);
+                  if (scope.parentId || scope.phasePeriod)
+                      item.Put("phase_control_unit", scope.parentId ? "SIBLING" : scope.wirePhase ? "BYTE" : "RECORD");
                   item.Put("sampled_records", scope.sampled);
                   item.Put("record_count", scope.records);
                   item.Put("validation_start", scope.validationStart);
@@ -722,6 +569,8 @@ void Overview(std::ostream& out, const TypeReport& types, const RelationReport* 
     case MessageStatus::Candidates:
         break;
     }
+    std::println(out, "Type conclusion  {}    Type search  {}", ConclusionCode(types.conclusion),
+                 types.search.limits.empty() ? "COMPLETE" : "SEARCH_INCOMPLETE");
     if (types.scopes.empty())
         return;
     std::println(out, "\nMessage boundaries\n Scope  Hypothesis  Level  Records  Held out  Evidence");
@@ -732,6 +581,7 @@ void Overview(std::ostream& out, const TypeReport& types, const RelationReport* 
         std::println(out, "Type search limits reached  {}", types.search.limits);
     if (relations && !relations->search.limits.empty())
         std::println(out, "Relation search limits reached  {}", relations->search.limits);
+    AuditPreview(out, types);
     if (types.hypotheses.empty())
     {
         std::println(out, "\nNo repeatable type selector found.");
@@ -743,7 +593,7 @@ void Overview(std::ostream& out, const TypeReport& types, const RelationReport* 
         const ScopeInfo& scope = types.scopes.at(h.scopeId - 1);
         std::println(out, "{:3}  {:5}  {:18}  {:5}  {:>10}  {:>7}  {}", h.id, h.scopeId, Method(h.rules.front().rule),
                      h.types.size(), std::format("{}/{}", h.assignments[0], scope.records),
-                     Gain(h.validation.predictions), Name(h.support));
+                     Gain(h.validation.aggregate), Name(h.support));
     }
 }
 
@@ -759,11 +609,12 @@ void TypeDetails(std::ostream& out, const TypeHypothesis& h, bool compact)
         for (const RuleEvidence& rule : h.rules | std::views::drop(1) | std::views::take(6))
             std::println(out, "    {:18}  {}", Method(rule.rule), Describe(rule.rule));
     }
+    ValidationPreview(out, h, compact);
     const Prediction& p = h.validation.predictions;
     if (!compact && p.eligible)
     {
-        std::println(out, "  Validation  {}/{}  background {}/{}  gain {:+.2f}%", p.matched, p.eligible, p.background,
-                     p.controls, 100 * p.Gain());
+        std::println(out, "  First target validation  {}/{}  background {}/{}  gain {:+.2f}%", p.matched, p.eligible,
+                     p.background, p.controls, 100 * p.Gain());
         std::println(out, "  Random-label baseline {:.2f}%  adjacent fields {}", 100 * h.validation.permutationRate,
                      Trials(h.validation.shiftedMatches, h.validation.shiftedTrials));
         if (h.validation.witness)

@@ -9,6 +9,7 @@ module protolens.analysis.message.relation;
 import std;
 import protolens.analysis.message.relation.report;
 import protolens.analysis.message.type;
+import protolens.analysis.message.type.fields;
 import protolens.analysis.message.type.report;
 import protolens.analysis.message.record;
 import protolens.analysis.message.boundary.hypothesis;
@@ -16,12 +17,17 @@ import protolens.analysis.message.boundary.hypothesis;
 namespace protolens::analysis::message::relation
 {
 LabeledRows::LabeledRows(std::span<const MessageRecord> messages, const type::TypeModel* model)
-    : rows(messages), trial(model ? model->evidence.trial : 0), mask(model ? model->mask : ~0ull)
+    : rows(messages), frozen(model), trial(model ? model->evidence.trial : 0), mask(model ? model->mask : ~0ull)
 {
     labels.reserve(rows.size());
+    segments.reserve(rows.size());
+    std::size_t segment = 0;
     selectors.reserve(rows.size());
     for (const MessageRecord& row : rows)
     {
+        if (!segments.empty() && !row.Follows(rows[segments.size() - 1]))
+            ++segment;
+        segments.push_back(segment);
         selectors.push_back(model ? type::Select(model->evidence.rule, row) : type::Selection{});
         labels.push_back(model ? model->Label(selectors.back()) : 0);
     }
@@ -29,7 +35,7 @@ LabeledRows::LabeledRows(std::span<const MessageRecord> messages, const type::Ty
 
 bool LabeledRows::Together(std::size_t i, std::size_t j) const noexcept
 {
-    return rows[i].parent.begin == rows[j].parent.begin && rows[i].parent.end == rows[j].parent.end;
+    return segments[i] == segments[j];
 }
 
 Reading LabeledRows::Key(std::size_t index, Field field) const
@@ -38,7 +44,9 @@ Reading LabeledRows::Key(std::size_t index, Field field) const
     if (reading)
     {
         reading.rules &= mask;
-        if (!reading.rules || selectors[index].Uses(reading))
+        if (!reading.rules || selectors[index].Uses(reading) ||
+            (frozen && frozen->fields &&
+             frozen->fields->Dependent(selectors[index].inputs, type::Inputs(rows[index], reading))))
             return {FieldState::Structural};
     }
     return reading;

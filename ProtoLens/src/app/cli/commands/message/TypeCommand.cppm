@@ -15,7 +15,7 @@ import protolens.cli.commands.message.output;
 export namespace protolens::cli
 {
 /// Infer message types and their distinguishing fields.
-class TypeCommand final : public TypedCommand<AnalysisOptions>
+class TypeCommand final : public TypedCommand<InferenceOptions>
 {
 public:
     /// Register the complete path and local help.
@@ -28,6 +28,6 @@ private:
      * @param context Borrowed streams and lazy shared engine.
      * @return Completion or the first execution or publication error.
      */
-    Result<void> Execute(const AnalysisOptions& options, const CommandContext& context) const override;
+    Result<void> Execute(const InferenceOptions& options, const CommandContext& context) const override;
 };
 } // namespace protolens::cli

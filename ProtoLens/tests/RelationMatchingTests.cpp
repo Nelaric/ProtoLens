@@ -51,7 +51,7 @@ type::TypeModel Model()
     model.evidence.rule = Field{Anchor::RecordStart, 0};
     model.evidence.trial = 1;
     model.evidence.ruleIds = {1};
-    model.predictor = type::Predictor{};
+    model.targets.emplace_back();
     return model;
 }
 

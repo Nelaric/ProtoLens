@@ -19,7 +19,9 @@ enum class ErrorDomain : std::uint16_t
     /// Task execution and cooperative cancellation.
     Task = 2,
     /// Message boundary detection.
-    MessageBoundary = 3
+    MessageBoundary = 3,
+    /// Capture metadata and independent validation inputs.
+    MessageCapture = 4
 };
 
 /// Identity of one error and its unique context layout.

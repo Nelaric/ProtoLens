@@ -179,7 +179,7 @@ struct RelationDetector::State
                 return;
             const LabeledRows data(rows, model);
             std::vector<RelationRule> rules = DiscoverOrder(data, search);
-            if (rows.size() >= 4 && (model || !childModel || !childModel->predictor))
+            if (rows.size() >= 4 && (model || !childModel || childModel->targets.empty()))
             {
                 const std::size_t share = keysLeft / remaining;
                 std::vector<RelationRule> keys = DiscoverKeys(data, share, search, stop);
@@ -297,9 +297,7 @@ RelationDetector::~RelationDetector() = default;
 void RelationDetector::Observe(const MessageRecord& row, const MessageRecord* parent)
 {
     State& s = *state_;
-    if (!s.pending.empty() &&
-        (row.validation != s.pending.front().validation || row.parent.begin != s.pending.front().parent.begin ||
-         row.parent.end != s.pending.front().parent.end))
+    if (!s.pending.empty() && (row.validation != s.pending.front().validation || !row.Follows(s.pending.back())))
     {
         s.Flush(true);
         s.FinishParent();

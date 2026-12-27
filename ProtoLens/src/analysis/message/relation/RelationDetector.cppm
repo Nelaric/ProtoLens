@@ -17,11 +17,13 @@ export namespace protolens::analysis::message::relation
 /// Labels and selector spans in the same order as their training rows.
 struct LabeledRows
 {
-    std::span<const MessageRecord> rows;    ///< Borrowed rows.
-    std::vector<std::uint32_t> labels;      ///< Zero for unknown.
-    std::vector<type::Selection> selectors; ///< Occupied bytes.
-    std::size_t trial = 0;                  ///< Zero for untyped.
-    std::uint64_t mask = 0;                 ///< Compatible rules.
+    std::span<const MessageRecord> rows;     ///< Borrowed rows.
+    std::vector<std::uint32_t> labels;       ///< Zero for unknown.
+    std::vector<type::Selection> selectors;  ///< Occupied bytes.
+    std::vector<std::size_t> segments;       ///< Contiguous run IDs.
+    const type::TypeModel* frozen = nullptr; ///< Borrowed lineage.
+    std::size_t trial = 0;                   ///< Zero for untyped.
+    std::uint64_t mask = 0;                  ///< Compatible rules.
 
     /**
      * @brief Classify one contiguous block for frozen tests.
@@ -34,7 +36,7 @@ struct LabeledRows
      * @brief Check sequence membership before comparing positions.
      * @param i First index in rows.
      * @param j Second index in rows.
-     * @return True when both records have the same parent.
+     * @return True within one uninterrupted session and parent.
      */
     [[nodiscard]] bool Together(std::size_t i, std::size_t j) const noexcept;
 

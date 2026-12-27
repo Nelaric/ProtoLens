@@ -259,7 +259,9 @@ private:
         Check(group.types.size() == 2 && group.types.front().count == 256);
         Check(group.assignments[0] == 512 && group.validation.classified == 128);
         Check(group.validation.predictions.matched == 128 && group.validation.predictions.background == 64);
-        Check(group.partitionSupport == Support::Strong && group.rules.size() >= 2);
+        Check(group.partitionSupport == Support::Supported && group.rules.size() >= 2);
+        Check(group.validation.independentTargets == 1 && group.validation.independentRows == 128);
+        Check(group.validation.permutation.adjustedP.value_or(1) <= 0.05);
         Check(std::ranges::any_of(group.rules,
                                   [](const type::RuleEvidence& rule)
                                   {

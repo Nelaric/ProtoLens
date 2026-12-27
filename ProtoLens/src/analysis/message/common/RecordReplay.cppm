@@ -8,6 +8,8 @@ export module protolens.analysis.message.replay;
 
 import std;
 import protolens.analysis.message.boundary.input;
+import protolens.analysis.message.capture;
+import protolens.analysis.message.boundary;
 import protolens.analysis.message.boundary.rule;
 import protolens.analysis.message.boundary.hypothesis;
 export import protolens.analysis.message.boundary.report;
@@ -24,6 +26,9 @@ struct ReplayPlan
     std::vector<boundary::FramingRule> rules;           ///< Compatible symbols.
     std::vector<Support> strengths;                     ///< Per rule.
     std::vector<ByteRange> parents;                     ///< Selected root samples.
+    const CaptureContext* capture = nullptr;            ///< Borrowed metadata.
+    std::uint32_t file = 0;                             ///< Independent file ID.
+    std::size_t ruleBit = 0;                            ///< External rule index.
 
     /**
      * @brief Enumerate logical views without multiplying equal raw cuts.
@@ -33,6 +38,21 @@ struct ReplayPlan
      */
     [[nodiscard]] static std::vector<ReplayPlan> Select(const boundary::BoundaryReport& report,
                                                         boundary::SearchSummary& summary);
+
+    /**
+     * @brief Add local framing for explicit regions and metadata subsets.
+     * @param[in,out] report Owner of all groups, including local ones.
+     * @param[in,out] summary Work limits and skipped alternatives.
+     * @param capture Immutable file and context index.
+     * @param detector Reuses the caller's analysis engine.
+     * @param input Original full input snapshot.
+     * @pre Invoke before submitting scope tasks to the executor.
+     * @return Frozen scopes or a region analysis error.
+     * @invalidates Invalidates prior pointers into the report's groups.
+     */
+    [[nodiscard]] static Result<std::vector<ReplayPlan>>
+    WithContext(boundary::BoundaryReport& report, boundary::SearchSummary& summary, const CaptureContext& capture,
+                const boundary::BoundaryDetector& detector, const boundary::InputFile& input);
 
     /**
      * @brief Find the strongest applicable upstream explanation.

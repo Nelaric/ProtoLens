@@ -11,6 +11,7 @@ import protolens.core.result;
 import protolens.cli.parameters;
 import protolens.cli.command;
 import protolens.analysis.message.boundary.report;
+import protolens.analysis.message;
 
 export namespace protolens::cli
 {
@@ -41,7 +42,7 @@ struct AnalysisOptions
         fields.Input("input", &AnalysisOptions::input);
         fields.Output(&AnalysisOptions::output);
         fields.Integer(Option("max-period"), &AnalysisOptions::maxPeriod, {.minimum = 2, .maximum = 65536});
-        fields.Choice(
+        fields.template Choice<MessageFormat>(
             Option("format"), &AnalysisOptions::format,
             {{"auto", MessageFormat::Automatic}, {"text", MessageFormat::Text}, {"json", MessageFormat::Json}});
     }
@@ -63,6 +64,31 @@ struct AnalysisOptions
     {
         return format == MessageFormat::Json || (format == MessageFormat::Automatic && !Destination().empty());
     }
+};
+
+/// Extra inputs apply only to commands that classify messages.
+struct InferenceOptions : AnalysisOptions
+{
+    std::vector<std::filesystem::path> validate; ///< Additional files.
+    std::filesystem::path context;               ///< Capture metadata.
+
+    /**
+     * @brief Extend the shared schema without changing boundary options.
+     * @tparam TFields Declaration surface supplied by the schema.
+     * @param fields Binder for classification options.
+     */
+    template <class TFields> static void Describe(TFields& fields)
+    {
+        AnalysisOptions::Describe(fields);
+        fields.Files(Option("validate"), &InferenceOptions::validate);
+        fields.File(Option("context"), &InferenceOptions::context);
+    }
+
+    /**
+     * @brief Build a disposable request for the selected command.
+     * @return Input paths in their original command-line order.
+     */
+    [[nodiscard]] analysis::message::MessageRequest Request() const;
 };
 
 /// The requested operation owns any downstream input failure.

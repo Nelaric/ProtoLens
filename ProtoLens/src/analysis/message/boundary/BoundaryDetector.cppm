@@ -58,6 +58,15 @@ public:
      */
     [[nodiscard]] Result<FramedInput> Inspect(const BoundaryRequest& request) const;
 
+    /**
+     * @brief Apply the same analysis to a caller-owned snapshot window.
+     * @param request Original file name and validated period limit.
+     * @param input Bounded input view owned through this call.
+     * @pre Call outside the engine pool after validating the period.
+     * @return Boundary report using local window coordinates.
+     */
+    [[nodiscard]] Result<BoundaryReport> InspectWindow(const BoundaryRequest& request, const InputFile& input) const;
+
 private:
     /// AnalysisSession owns the tasks, each Run owns its borrowed data.
     const AnalysisEngine& engine_;

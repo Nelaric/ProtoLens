@@ -14,8 +14,14 @@ export import protolens.analysis.message.relation.report;
 
 export namespace protolens::analysis::message
 {
-/// All operations share a raw input path and fixed-period bound.
-using MessageRequest = boundary::BoundaryRequest;
+/// Only the first file contributes to framing or selector discovery.
+struct MessageRequest
+{
+    std::filesystem::path input;                 ///< Discovery stream.
+    std::uint32_t maxPeriod = 4096;              ///< Fixed period limit.
+    std::vector<std::filesystem::path> validate; ///< Independent captures.
+    std::filesystem::path context;               ///< Optional JSON Lines.
+};
 
 /// One operation owns its file metadata, samples, tasks and output.
 class MessageAnalysis final
@@ -36,7 +42,7 @@ public:
      * @validation BoundaryDetector validates the limit and file.
      * @return Complete report or originating error.
      */
-    [[nodiscard]] Result<boundary::BoundaryReport> AnalyzeBoundary(const MessageRequest& request) const;
+    [[nodiscard]] Result<boundary::BoundaryReport> AnalyzeBoundary(const boundary::BoundaryRequest& request) const;
 
     /**
      * @brief Test message partitions on independently replayed rows.

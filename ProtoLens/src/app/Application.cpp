@@ -10,6 +10,7 @@
 module protolens.application;
 
 import std;
+import protolens.analysis.message.capture;
 import protolens.analysis.engine;
 import protolens.analysis.message.boundary.report;
 import protolens.core.result;
@@ -74,6 +75,19 @@ int Application::Run(std::span<const std::string_view> args) const
             if (id == ErrorTraits<cli::OutputFailed>::Id)
             {
                 err_ << "cli.output_failed: Cannot write command output\n";
+            }
+            else if (const std::optional<analysis::message::CaptureFailure> capture =
+                         handled->result.error().As<analysis::message::CaptureFailure>())
+            {
+                constexpr std::array messages{"Cannot open context file",     "Invalid context record",
+                                              "Overlapping context ranges",   "Duplicate validation input",
+                                              "Cannot open validation input", "Context exceeds 16 MiB"};
+                err_ << "message: " << messages[std::to_underlying(capture->code)];
+                if (capture->file)
+                    err_ << " (validation file " << capture->file << ')';
+                if (capture->line)
+                    err_ << " at line " << capture->line;
+                err_ << '\n';
             }
             else if (const std::optional<cli::MessageFailure> failure =
                          handled->result.error().As<cli::MessageFailure>())
