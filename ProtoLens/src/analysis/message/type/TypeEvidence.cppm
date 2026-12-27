@@ -25,17 +25,25 @@ enum class Conclusion
 /// Nonexclusive alternative explanations for a selector or target.
 enum class Role
 {
-    Counter,           ///< Repeated fixed step.
-    Sequence,          ///< Ordered with gaps.
-    Timestamp,         ///< Time progression.
-    Length,            ///< Record size or extent.
-    Checksum,          ///< Known aggregate.
-    SessionId,         ///< Session association.
-    EndpointId,        ///< Source association.
-    HighEntropy,       ///< Broad distribution.
-    DerivedField,      ///< Dependent expression.
-    CounterProjection, ///< Part of a counter.
-    OrderCorrelated    ///< Long contiguous runs.
+    Counter,            ///< Repeated fixed step.
+    Sequence,           ///< Ordered with gaps.
+    Timestamp,          ///< Time progression.
+    Length,             ///< Record size or extent.
+    Checksum,           ///< Known aggregate.
+    SessionId,          ///< Session association.
+    EndpointId,         ///< Source association.
+    HighEntropy,        ///< Broad distribution.
+    DerivedField,       ///< Dependent expression.
+    CounterProjection,  ///< Part of a counter.
+    OrderCorrelated,    ///< Long contiguous runs.
+    ChecksumSuspected,  ///< Unconfirmed checksum.
+    ChecksumConstraint, ///< Ambiguous location.
+    ChecksumConfirmed,  ///< Frozen check field.
+    PeriodicIdentifier, ///< Recurrent code.
+    PeriodicProjection, ///< Repeating counter bits.
+    SlotId,             ///< Repeating block.
+    InterleavedId,      ///< Independent lane.
+    FramingPhase        ///< Subdivided frame.
 };
 
 /// One role and the evidence for applying a penalty.

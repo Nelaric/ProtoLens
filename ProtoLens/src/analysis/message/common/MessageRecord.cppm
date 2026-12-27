@@ -124,7 +124,9 @@ enum class FieldState
     Missing,    ///< Outside this record.
     Unknown,    ///< Opaque symbol.
     Structural, ///< Framing only.
-    Invalid     ///< Malformed encoding.
+    Invalid,    ///< Malformed encoding.
+    Excluded,   ///< Outside active region.
+    Unavailable ///< Not projected.
 };
 
 /// A logical value and the exact bytes that supplied it.
@@ -167,6 +169,37 @@ struct Symbol
     bool known = false;      ///< Has a decoded value.
 };
 
+/**
+ * @brief Immutable search plan. Ranges are half-open logical coordinates,
+ * never file offsets.
+ */
+struct FieldWindow
+{
+    /// Disjoint included intervals. Empty means unrestricted.
+    std::vector<ByteRange> ranges;
+    /// Candidate positions in the selected area.
+    std::vector<Field> starts;
+    /// Additional source slots including decoder lookahead.
+    std::vector<Field> extra;
+
+    /**
+     * @brief Check a single logical byte against the requested area.
+     * @param index Absolute index within the original message.
+     * @return True for an allowed position.
+     */
+    [[nodiscard]] bool Contains(std::uint64_t index) const noexcept;
+};
+
+/// An interior observation carried across physical and logical views.
+struct ProjectedSymbol
+{
+    std::uint64_t index; ///< Logical offset.
+    /// Stable provenance slot in the field window.
+    std::size_t slot;
+    /// Original wire location and framing mask.
+    Symbol symbol;
+};
+
 /// Optional capture provenance. Zero means unavailable for each ID.
 struct RecordContext
 {
@@ -202,6 +235,14 @@ struct NestedObservation
     std::optional<std::uint64_t> layout; ///< First four child sizes.
 };
 
+/// Parent-decoded bytes for a child with nonlinear wire coordinates.
+struct LayerImage
+{
+    std::vector<std::byte> bytes;       ///< Before child unescaping.
+    std::vector<std::uint32_t> cuts;    ///< Relative raw boundaries.
+    std::vector<std::uint32_t> unknown; ///< Opaque positions.
+};
+
 /// Owned record features survive the block that contained the header.
 struct MessageRecord
 {
@@ -221,13 +262,34 @@ struct MessageRecord
     bool opaque = false;                       ///< Contains unknown bytes.
     /// Logical prefix followed by a non-overlapping suffix.
     std::array<Symbol, MessageBudget::Prefix + MessageBudget::Tail> symbols{};
+    std::shared_ptr<const FieldWindow> window; ///< Additional scoped reads.
+    /// Sorted sparse interior symbols.
+    std::vector<ProjectedSymbol> projected;
+    /// Limit selector and target reads after role analysis.
+    bool restricted = false;
     std::vector<Symbol> interior;            ///< Extra payload window.
     std::vector<std::byte> wire;             ///< Small record or preview.
     std::vector<std::byte> logical;          ///< Complete small content.
     std::array<std::byte, 8> wireTail{};     ///< Long row filter.
+    std::shared_ptr<const LayerImage> layer; ///< Nonlinear parent view.
     std::uint64_t bodyId = 0;                ///< Verified suffix identity.
     RecordContext context;                   ///< Capture labels.
+    std::array<ByteRange, 4> checksums{};    ///< Confirmed output spans.
+    /// Sequence-relative original ordinal for a phase-control action.
+    std::optional<std::uint64_t> phase;
     std::optional<NestedObservation> nested; ///< Inner partition.
+
+    /**
+     * @brief Account for owned storage in each deterministic sample.
+     * @return Record size plus the retained byte and position arrays.
+     */
+    [[nodiscard]] std::size_t RetainedBytes() const noexcept
+    {
+        const std::size_t extra =
+            layer ? layer->bytes.size() + sizeof(std::uint32_t) * (layer->cuts.size() + layer->unknown.size()) : 0;
+        return sizeof(MessageRecord) + wire.size() + logical.size() + interior.size() * sizeof(Symbol) +
+               projected.size() * sizeof(ProjectedSymbol) + extra;
+    }
 
     /**
      * @brief Identify the sequence used for adjacent observations.

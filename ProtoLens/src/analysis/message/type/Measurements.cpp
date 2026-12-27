@@ -25,7 +25,10 @@ Sources Inputs(const MessageRecord& row, const Reading& reading) noexcept
         else if (row.payloadStart && i >= *row.payloadStart && i - *row.payloadStart < 48)
             sources.set(MessageBudget::Prefix + MessageBudget::Tail + i - *row.payloadStart);
         else
-            sources.set(125);
+        {
+            const auto extra = std::ranges::lower_bound(row.projected, i, {}, &ProjectedSymbol::index);
+            sources.set(extra != row.projected.end() && extra->index == i ? 128 + extra->slot : 125);
+        }
     }
     return sources;
 }
@@ -119,6 +122,9 @@ std::optional<std::string> Token(const MessageRecord& row, Field start)
 
 std::optional<Measurement> Measure(const MessageRecord& row, const Target& target)
 {
+    // Whole-message length and nested composition may contain excluded bytes.
+    if (row.restricted && (target.dimension == Dimension::Length || target.dimension == Dimension::Nested))
+        return {};
     if (target.dimension == Dimension::Length)
         return Measurement{row.length, row.rules, {}, Sources{}.set(SizeSource)};
     if (target.dimension == Dimension::Nested)

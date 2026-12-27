@@ -7,6 +7,10 @@
 export module protolens.analysis.message.type.fields;
 
 import std;
+import protolens.analysis.message.record;
+import protolens.analysis.message.type.evidence;
+import protolens.analysis.message.checksum;
+import protolens.analysis.message.periodic.report;
 import protolens.analysis.message.boundary.hypothesis;
 export import protolens.analysis.message.type.report;
 
@@ -23,6 +27,17 @@ struct Mark
     bool moving = false; ///< Variable original offset.
 };
 
+/// Owned discovery graph, persisted only with its original logical window.
+struct FieldGraph
+{
+    std::array<Sources, SourceCount> parents{};      ///< Transitive input closure.
+    std::array<std::uint8_t, SourceCount> varying{}; ///< Changing bits.
+    std::vector<Mark> marks;                         ///< Scoped warnings.
+    /// Footprints in dependency ID order.
+    std::vector<Sources> edges;
+    Sources active; ///< Bytes with ancestors.
+};
+
 /**
  * @brief Directed parentage. A joint expression inherits both inputs without
  * declaring the two operands dependent on one another.
@@ -31,14 +46,41 @@ class FieldAnalysis final
 {
 public:
     /**
+     * @brief Restore a graph validated against the same scope and projection.
+     * @param graph Owned discovery state, without any borrowed record views.
+     */
+    explicit FieldAnalysis(FieldGraph graph) : graph_(std::move(graph))
+    {
+    }
+
+    /**
+     * @brief Borrow the discovery state to freeze a scope.
+     * @return Graph valid for the lifetime of this analysis.
+     */
+    [[nodiscard]] const FieldGraph& Graph() const noexcept
+    {
+        return graph_;
+    }
+
+    /**
      * @brief Analyze unpruned scalar streams and their derivations.
      * @param rows Discovery records only, in original order.
      * @param[in,out] diagnostics Scope ledger and field evidence.
      * @param[in,out] search Receives exhausted dependency limits.
      * @param stop Cooperative cancellation between columns.
+     * @param checks Precomputed checksum results for this scope.
      */
     FieldAnalysis(std::span<const MessageRecord> rows, Diagnostics& diagnostics, boundary::SearchSummary& search,
-                  std::stop_token stop);
+                  std::stop_token stop, const checksum::ChecksumDetector* checks = nullptr);
+
+    /**
+     * @brief Add discovery-only period annotations without vetoing types.
+     * @param rows Discovery records with protected checksums.
+     * @param periods Frozen phase and occurrence hypotheses.
+     * @param[in,out] report Role ledger to extend.
+     */
+    void Periods(std::span<const MessageRecord> rows, std::span<const periodic::PeriodicHypothesis> periods,
+                 Diagnostics& report);
 
     /**
      * @brief Include all transitive inputs of a proposed expression.
@@ -63,6 +105,15 @@ public:
     [[nodiscard]] bool Excluded(Sources inputs, std::uint8_t mask = 255) const noexcept;
 
     /**
+     * @brief Inspect a particular confirmed role, including ancestors.
+     * @param inputs Footprint of one operand.
+     * @param role Alternative to test.
+     * @param mask Only the operand's retained bits.
+     * @return True for a confirmed, intersecting role of this kind.
+     */
+    [[nodiscard]] bool Confirmed(Sources inputs, Role role, std::uint8_t mask = 255) const noexcept;
+
+    /**
      * @brief Penalize risks and distinguish exclusions from suspicions.
      * @param[in,out] evidence Selector and its discovery annotations.
      * @param inputs Direct input positions in the discovery rows.
@@ -79,11 +130,11 @@ public:
     [[nodiscard]] bool Dependent(Sources left, Sources right) const noexcept;
 
 private:
-    std::array<Sources, 128> parents_{};      ///< Input closure.
-    std::array<std::uint8_t, 128> varying_{}; ///< Changing bits.
-    std::vector<Mark> marks_;                 ///< Scoped warnings.
-    std::vector<Sources> edges_;              ///< Ordered edge footprints.
-    Sources active_;                          ///< Bytes with ancestors.
+    void Checks(std::span<const MessageRecord> rows, Diagnostics& report, const checksum::ChecksumDetector* checks,
+                std::stop_token stop);
+
+    /// Whole-scope roles and lineage.
+    FieldGraph graph_;
 };
 
 /// Check frozen equations on held-out rows without learning new constants.

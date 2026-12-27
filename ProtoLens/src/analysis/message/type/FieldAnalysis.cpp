@@ -7,6 +7,7 @@
 module protolens.analysis.message.type.fields;
 
 import std;
+import protolens.analysis.message.checksum;
 import protolens.analysis.message.type.series;
 import protolens.analysis.message.type.report;
 import protolens.analysis.message.type.evidence;
@@ -348,12 +349,14 @@ Sources ParentInputs(const Column& stream, const Dependency& edge, Rows rows)
 }
 } // namespace
 
-FieldAnalysis::FieldAnalysis(Rows rows, Diagnostics& diagnostics, boundary::SearchSummary& search, std::stop_token stop)
+FieldAnalysis::FieldAnalysis(Rows rows, Diagnostics& diagnostics, boundary::SearchSummary& search, std::stop_token stop,
+                             const checksum::ChecksumDetector* checks)
 {
     FieldInventory inventory = InspectFields(rows, diagnostics, stop);
-    marks_ = std::move(inventory.marks);
-    varying_ = inventory.varying;
-    varying_[SizeSource] = varying_[ChildSource] = 255;
+    graph_.marks = std::move(inventory.marks);
+    graph_.varying = inventory.varying;
+    Checks(rows, diagnostics, checks, stop);
+    graph_.varying[SizeSource] = graph_.varying[ChildSource] = 255;
     std::map<Field, const Column*> lookup;
     std::vector<const Column*> columns;
     for (const Column& stream : inventory.series)
@@ -414,41 +417,42 @@ FieldAnalysis::FieldAnalysis(Rows rows, Diagnostics& diagnostics, boundary::Sear
         if (edge.other)
             sources |= lookup.at(*edge.other)->changing;
         if (id <= maxEdges)
-            edges_.push_back(sources | output.changing);
+            graph_.edges.push_back(sources | output.changing);
         if (edge.input && derived.insert(edge.output).second)
         {
             diagnostics.roles.push_back({edge.output, Role::DerivedField, false, edge.eligible, edge.matched,
                                          edge.constant, 0, "FIELD_EQUATION", output.width});
-            marks_.push_back({output.changing, Role::DerivedField, 255, false, output.inputs.count() > output.width});
+            graph_.marks.push_back(
+                {output.changing, Role::DerivedField, 255, false, output.inputs.count() > output.width});
         }
-        for (std::size_t j = 0; j < parents_.size(); ++j)
+        for (std::size_t j = 0; j < graph_.parents.size(); ++j)
         {
             if (output.changing[j])
-                parents_[j] |= sources;
+                graph_.parents[j] |= sources;
         }
-        active_ |= output.changing;
+        graph_.active |= output.changing;
     }
     if (diagnostics.dependencies.size() > maxEdges)
     {
         diagnostics.dependencies.resize(maxEdges);
         search.Limit("DEPENDENCY_EXAMPLES");
     }
-    for (std::size_t i = 0; i < parents_.size(); ++i)
-        if (active_[i])
-            for (Sources& ancestors : parents_)
+    for (std::size_t i = 0; i < graph_.parents.size(); ++i)
+        if (graph_.active[i])
+            for (Sources& ancestors : graph_.parents)
                 if (ancestors[i])
-                    ancestors |= parents_[i];
+                    ancestors |= graph_.parents[i];
 }
 
 Sources FieldAnalysis::Origins(Sources direct) const noexcept
 {
     Sources result = direct;
-    direct &= active_;
+    direct &= graph_.active;
     for (std::size_t i = 0; direct.any(); ++i)
     {
         if (!direct[i])
             continue;
-        result |= parents_[i];
+        result |= graph_.parents[i];
         direct.reset(i);
     }
     return result;
@@ -463,7 +467,7 @@ std::uint8_t FieldAnalysis::CounterBits(Sources inputs) const noexcept
 {
     std::uint8_t bits = 0;
     inputs.reset(SizeSource);
-    for (const Mark& mark : marks_)
+    for (const Mark& mark : graph_.marks)
         if (mark.confirmed && mark.role == Role::Counter && mark.inputs == inputs && mark.mask != 255)
             bits |= mark.mask;
     return bits;
@@ -472,7 +476,7 @@ std::uint8_t FieldAnalysis::CounterBits(Sources inputs) const noexcept
 bool FieldAnalysis::Excluded(Sources inputs, std::uint8_t mask) const noexcept
 {
     const Sources all = Origins(inputs);
-    for (const Mark& mark : marks_)
+    for (const Mark& mark : graph_.marks)
     {
         if (!mark.confirmed || (all & mark.inputs).none() || (mark.moving && inputs != mark.inputs))
             continue;
@@ -480,6 +484,18 @@ bool FieldAnalysis::Excluded(Sources inputs, std::uint8_t mask) const noexcept
             return true;
     }
     return false;
+}
+
+bool FieldAnalysis::Confirmed(Sources inputs, Role role, std::uint8_t mask) const noexcept
+{
+    const Sources all = Origins(inputs);
+    inputs.reset(SizeSource);
+    return std::ranges::any_of(graph_.marks,
+                               [&](const Mark& mark)
+                               {
+                                   return mark.confirmed && mark.role == role && (mark.inputs & all).any() &&
+                                          (!mark.moving || inputs == mark.inputs) && (mark.mask & mask);
+                               });
 }
 
 bool FieldAnalysis::Annotate(RuleEvidence& evidence, Sources inputs) const
@@ -492,10 +508,15 @@ bool FieldAnalysis::Annotate(RuleEvidence& evidence, Sources inputs) const
         if (std::ranges::contains(evidence.roles, role))
             return;
         evidence.roles.push_back(role);
-        evidence.penalty += role == Role::HighEntropy || role == Role::DerivedField ? 6 : 18;
+        if (role == Role::PeriodicIdentifier || role == Role::InterleavedId || role == Role::ChecksumConstraint)
+            return;
+        evidence.penalty += role == Role::HighEntropy || role == Role::DerivedField || role == Role::SlotId ||
+                                    role == Role::FramingPhase
+                                ? 6
+                                : 18;
     };
     Sources confirmed;
-    for (const Mark& mark : marks_)
+    for (const Mark& mark : graph_.marks)
     {
         Sources physical = inputs;
         physical.reset(SizeSource);
@@ -507,16 +528,16 @@ bool FieldAnalysis::Annotate(RuleEvidence& evidence, Sources inputs) const
         if (mark.confirmed && (mask & ~mark.mask) == 0)
             confirmed |= mark.inputs;
         if (mark.confirmed && projected && (inputs & mark.inputs).none())
-            for (std::size_t i = 0; i < parents_.size(); ++i)
-                if (physical[i] && (parents_[i] & mark.inputs).any())
+            for (std::size_t i = 0; i < graph_.parents.size(); ++i)
+                if (physical[i] && (graph_.parents[i] & mark.inputs).any())
                     confirmed.set(i);
     }
-    for (std::size_t i = 0; i < edges_.size() && evidence.dependencies.size() < 16; ++i)
-        if ((inputs & edges_[i]).any())
+    for (std::size_t i = 0; i < graph_.edges.size() && evidence.dependencies.size() < 16; ++i)
+        if ((inputs & graph_.edges[i]).any())
             evidence.dependencies.push_back(i + 1);
     Sources changing = inputs;
-    for (std::size_t i = 0; i < varying_.size(); ++i)
-        if (!(varying_[i] & mask))
+    for (std::size_t i = 0; i < graph_.varying.size(); ++i)
+        if (!(graph_.varying[i] & mask))
             changing.reset(i);
     return changing.any() && (changing & ~confirmed).none() && !inputs[SizeSource] && !inputs[ChildSource];
 }

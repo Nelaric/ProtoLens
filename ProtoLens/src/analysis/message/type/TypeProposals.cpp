@@ -337,7 +337,8 @@ void Joint(std::span<const Unit> units, boundary::SearchSummary& search, const O
 
 void Propose(Rows rows, boundary::SearchSummary& search, std::stop_token stop, const Offer& offer)
 {
-    offer(LengthGroup{});
+    if (!rows.empty() && !rows.front().restricted)
+        offer(LengthGroup{});
     std::vector<Unit> units;
     std::vector<Unit> parts;
     std::vector<std::vector<std::uint64_t>> coordinates;

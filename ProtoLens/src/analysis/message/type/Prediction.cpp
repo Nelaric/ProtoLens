@@ -19,8 +19,9 @@ std::uint64_t Predictor::Control(const MessageRecord& row) const
 {
     if (!phases.empty())
     {
-        const std::size_t index =
-            row.sibling ? row.sibling - 1 : (wirePhase ? row.raw.begin : row.ordinal - 1) % phases.size();
+        const std::size_t index = row.phase     ? *row.phase % phases.size()
+                                  : row.sibling ? row.sibling - 1
+                                                : (wirePhase ? row.raw.begin : row.ordinal - 1) % phases.size();
         const std::uint64_t baseline =
             index < phases.size() ? phases[index] : std::numeric_limits<std::uint64_t>::max();
         if (baseline != std::numeric_limits<std::uint64_t>::max())
@@ -128,7 +129,7 @@ Fit Train(Rows rows, const TrainingLabels& labels, const FeatureColumn& column, 
     predictor.rules = column.rules;
     predictor.inputs = column.inputs;
     Values pooled;
-    const bool children = !rows.empty() && rows.front().sibling;
+    const bool children = !rows.empty() && rows.front().sibling && !rows.front().phase;
     std::vector<Values> phases(children ? 32 : labels.phasePeriod);
     std::vector<Values> classes(labels.classes);
     std::map<std::uint64_t, Values> lengths;
@@ -145,8 +146,9 @@ Fit Train(Rows rows, const TrainingLabels& labels, const FeatureColumn& column, 
         if (!phases.empty())
         {
             const std::size_t position =
-                rows[i].sibling ? rows[i].sibling - 1
-                                : (labels.wirePhase ? rows[i].raw.begin : rows[i].ordinal - 1) % phases.size();
+                rows[i].phase     ? *rows[i].phase % phases.size()
+                : rows[i].sibling ? rows[i].sibling - 1
+                                  : (labels.wirePhase ? rows[i].raw.begin : rows[i].ordinal - 1) % phases.size();
             if (position < phases.size())
                 phases[position].push_back(observed.value);
         }
@@ -498,12 +500,15 @@ Predictions FreezePredictions(Rows rows, const TrainingLabels& labels, const Pre
         if ((origin & taken).any() || !Independent(labels, column, fields))
             continue;
         Fit fit = Train(rows, labels, column);
-        if (fit.predictor.gain < 0.04 || fit.performance.eligible * 2 < labels.applicable)
+        // Preserve the same targets under phase control. A feature explained
+        // completely by phase must still report its zero residual gain.
+        const bool conditioned = !rows.empty() && rows.front().phase.has_value();
+        if (!conditioned && (fit.predictor.gain < 0.04 || fit.performance.eligible * 2 < labels.applicable))
             continue;
         // With many mask candidates a weak in-sample mode can be pure
         // selection noise. A target must improve held-out training blocks
         // before it is allowed to dilute or reinforce the final statistic.
-        if (labels.applicable >= 32)
+        if (!conditioned && labels.applicable >= 32)
         {
             const ValidationCheck check = Split(rows, labels, std::span(&column, 1), "BLOCKED");
             if (check.prediction.eligible < 16 || check.prediction.Gain() < 0.08)

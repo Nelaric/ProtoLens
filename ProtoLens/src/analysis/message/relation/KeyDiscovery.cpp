@@ -106,7 +106,7 @@ bool LengthDependent(const LabeledRows& data, Field field)
 }
 
 /// Retain diverse positions before adding less common representations.
-void Propose(const LabeledRows& data, Lane& lane, Field field)
+void Propose(const LabeledRows& data, Lane& lane, Field field, std::map<std::string, std::uint64_t>* diagnostics)
 {
     KeyColumn column{field, {}, 0, ~0ull, 0.0};
     std::set<std::uint32_t> values;
@@ -123,9 +123,20 @@ void Propose(const LabeledRows& data, Lane& lane, Field field)
         }
     }
     if (!column.mask || values.size() < 2 || seen * 5 < lane.positions.size() * 3)
+    {
+        if (diagnostics)
+            ++(*diagnostics)[!column.mask        ? "INCOMPATIBLE_FRAMING"
+                             : !seen             ? "NO_READABLE_KEY"
+                             : values.size() < 2 ? "CONSTANT_KEY"
+                                                 : "LOW_KEY_COVERAGE"];
         return;
+    }
     if (LengthDependent(data, field))
+    {
+        if (diagnostics)
+            ++(*diagnostics)["LENGTH_DEPENDENT"];
         return;
+    }
     column.distinct = values.size();
     const double simplicity = field.mask != 255 ? 1.0 : field.encoding == Encoding::UInt8 ? 9.0 : 5.0;
     column.priority = simplicity + Rate(seen, lane.positions.size()) + 2 * Rate(values.size(), seen) -
@@ -135,7 +146,7 @@ void Propose(const LabeledRows& data, Lane& lane, Field field)
     lane.columns.push_back(std::move(column));
 }
 
-void Columns(const LabeledRows& data, Lane& lane, Summary& search)
+void Columns(const LabeledRows& data, Lane& lane, Summary& search, std::map<std::string, std::uint64_t>* diagnostics)
 {
     for (const Field& position : FieldPositions(data.rows))
     {
@@ -145,7 +156,7 @@ void Columns(const LabeledRows& data, Lane& lane, Summary& search)
             Field field = position;
             field.encoding = encoding;
             if (data.rows.size() >= 8 || encoding == Encoding::UInt8)
-                Propose(data, lane, field);
+                Propose(data, lane, field, diagnostics);
         }
         if (data.rows.size() < 8)
             continue;
@@ -153,7 +164,7 @@ void Columns(const LabeledRows& data, Lane& lane, Summary& search)
         {
             Field field = position;
             field.mask = static_cast<std::uint8_t>(mask);
-            Propose(data, lane, field);
+            Propose(data, lane, field, diagnostics);
         }
     }
     std::ranges::stable_sort(lane.columns, std::greater{}, &KeyColumn::priority);
@@ -290,11 +301,108 @@ std::optional<std::int64_t> Offset(const LabeledRows& data, const Lane& a, const
         return delta;
     return {};
 }
+// A second scalar is nominated only when the first is ambiguous on
+// discovery. Both controls use exactly the same horizon and training rows.
+void CombineKeys(const LabeledRows& data, std::vector<RelationRule>& keys, std::size_t limit, Summary& search,
+                 std::map<std::string, std::uint64_t>* diagnostics, std::stop_token stop)
+{
+    if (keys.size() < 2 || data.rows.size() < 16)
+        return;
+    const auto count = keys.size();
+    std::vector<std::optional<RelationEvidence>> singles(count);
+    const auto measure = [&](const RelationRule& r)
+    {
+        Trial test{};
+        test.result.rule = r;
+        std::size_t i = 0;
+        while (i < data.rows.size())
+        {
+            auto j = i + 1;
+            while (j < data.rows.size() && data.Together(i, j))
+                ++j;
+            const auto sample = data.rows.subspan(i, j - i);
+            const LabeledRows subset(sample, data.frozen);
+            MatchKeys({subset, 0, j - i, false, sample.front().ordinal}, test);
+            i = j;
+        }
+        return test.result.discovery;
+    };
+    const auto read = [&](std::size_t i) -> const RelationEvidence&
+    {
+        if (!singles[i])
+            singles[i] = measure(keys[i]);
+        return *singles[i];
+    };
+    std::size_t work = 0;
+    std::set<std::pair<std::uint32_t, std::uint32_t>> done;
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        const auto& a = keys[i];
+        if (a.secondary || a.key->comparison == Comparison::SequenceIncrement || stop.stop_requested())
+            continue;
+        for (std::size_t j = i + 1; j < count; ++j)
+        {
+            const auto& b = keys[j];
+            if (b.secondary || b.key->comparison == Comparison::SequenceIncrement || a.source != b.source ||
+                a.target != b.target || a.window != b.window || a.key->source == b.key->source ||
+                a.key->target == b.key->target || !(a.key->rules & b.key->rules) || done.contains({a.source, a.target}))
+                continue;
+            if (work++ >= 12)
+            {
+                search.Limit("COMPOSITE_KEY_BUDGET");
+                return;
+            }
+            const auto& left = read(i);
+            const auto& right = read(j);
+            if (!left.ambiguous || !right.ambiguous)
+                continue;
+            ++search.tested;
+            auto both = a;
+            both.secondary = b.key;
+            const auto joint = measure(both);
+            if (joint.unique < 2 || joint.unique <= std::max(left.unique, right.unique))
+            {
+                if (diagnostics)
+                    ++(*diagnostics)[joint.reasons.contains("DEPENDENT_KEY_COMPONENTS") ? "DEPENDENT_KEY_COMPONENTS"
+                                                                                        : "NO_INCREMENTAL_PAIR_GAIN"];
+                continue;
+            }
+            done.emplace(a.source, a.target);
+            const auto siblings = std::ranges::count_if(keys, [&](const auto& key)
+                                                        { return key.source == a.source && key.target == a.target; });
+            if (keys.size() < limit && siblings < 5)
+                keys.push_back(both);
+            else
+            {
+                // Replace only an unused lower-ranked alias. Keep both
+                // scalar controls available for holdout ablation.
+                auto slot = count;
+                while (slot > j + 1)
+                {
+                    const auto& possible = keys[slot - 1];
+                    if (!possible.secondary && possible.source == a.source && possible.target == a.target)
+                        break;
+                    --slot;
+                }
+                if (slot <= j + 1)
+                {
+                    search.Limit("COMPOSITE_KEY_BUDGET");
+                    continue;
+                }
+                keys[slot - 1] = std::move(both);
+            }
+            ++search.shortlisted;
+            break;
+        }
+    }
+}
 } // namespace
 
 std::vector<RelationRule> DiscoverKeys(const LabeledRows& data, std::size_t limit, Summary& search,
-                                       std::stop_token stop)
+                                       std::stop_token stop, std::map<std::string, std::uint64_t>* diagnostics)
 {
+    if (!limit)
+        return {};
     std::map<std::uint32_t, Lane> groups;
     for (std::size_t i = 0; i < data.rows.size(); ++i)
     {
@@ -315,7 +423,7 @@ std::vector<RelationRule> DiscoverKeys(const LabeledRows& data, std::size_t limi
         search.Limit("KEY_TYPES");
     }
     for (Lane* lane : lanes)
-        Columns(data, *lane, search);
+        Columns(data, *lane, search, diagnostics);
 
     std::vector<Candidate> candidates;
     for (const Lane* a : lanes)
@@ -334,6 +442,8 @@ std::vector<RelationRule> DiscoverKeys(const LabeledRows& data, std::size_t limi
                     std::optional<Candidate> candidate = Test(data, *a, *b, left, right, 0);
                     if (candidate)
                         candidates.push_back(std::move(*candidate));
+                    else if (diagnostics)
+                        ++(*diagnostics)["INSUFFICIENT_KEY_MATCHES"];
                     const std::optional<std::int64_t> delta = Offset(data, *a, *b, left, right);
                     if (delta)
                     {
@@ -355,13 +465,32 @@ std::vector<RelationRule> DiscoverKeys(const LabeledRows& data, std::size_t limi
     // spending slots on aliases, such as individual bytes of a word.
     std::set<std::tuple<std::uint32_t, std::uint32_t, Comparison>> families;
     std::vector<Candidate> aliases;
+    using LanePair = std::pair<std::uint32_t, std::uint32_t>;
+    std::map<LanePair, std::vector<CorrelationKey>> bytePositions;
+    std::vector<Candidate> distinctBytes;
     std::vector<Candidate> leaders;
     for (const Candidate& candidate : candidates)
     {
         const RelationRule& rule = candidate.rule;
         const bool first = families.emplace(rule.source, rule.target, rule.key->comparison).second;
-        (first ? leaders : aliases).push_back(candidate);
+        // A second byte can be a cyclic slot or an independent key.
+        // Test it before filling the pair quota with wider aliases.
+        const bool byte = rule.key->comparison == Comparison::ByteEqual &&
+                          rule.key->source.encoding == Encoding::UInt8 && rule.key->target.encoding == Encoding::UInt8;
+        auto& positions = bytePositions[{rule.source, rule.target}];
+        const bool distinct =
+            byte && positions.size() < 2 &&
+            std::ranges::none_of(positions,
+                                 [&](const auto& previous) {
+                                     return previous.source == rule.key->source || previous.target == rule.key->target;
+                                 });
+        if (distinct)
+            positions.push_back(*rule.key);
+        (distinct ? distinctBytes : first ? leaders : aliases).push_back(candidate);
     }
+    // Two disjoint operands must survive before filling all five places
+    // with comparison aliases on the first byte.
+    leaders.insert(leaders.begin(), distinctBytes.begin(), distinctBytes.end());
     leaders.append_range(std::move(aliases));
     std::map<std::pair<std::uint32_t, std::uint32_t>, unsigned> perPair;
     for (const Candidate& candidate : leaders)
@@ -376,6 +505,9 @@ std::vector<RelationRule> DiscoverKeys(const LabeledRows& data, std::size_t limi
         if (result.size() == limit)
             break;
     }
+    if (diagnostics && leaders.size() > result.size())
+        (*diagnostics)["KEY_NOT_EVALUATED"] += leaders.size() - result.size();
+    CombineKeys(data, result, limit, search, diagnostics, stop);
     return result;
 }
 } // namespace protolens::analysis::message::relation

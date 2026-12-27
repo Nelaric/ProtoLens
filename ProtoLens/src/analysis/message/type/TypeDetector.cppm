@@ -25,7 +25,25 @@ struct TypeModel
     std::shared_ptr<const FieldAnalysis> fields;       ///< Shared lineage.
     std::uint64_t mask = 0;                            ///< Valid framing rules.
     std::size_t family = 0;                            ///< Training partition.
-    double merit = 0;                                  ///< Training rank.
+    /// Rejected dependent witnesses.
+    std::vector<TargetExclusion> excluded;
+    /// Requested rule or independent control.
+    std::string purpose = "DISCOVERED";
+    /// Source rule when replaying a frozen model.
+    std::size_t origin = 0;
+    /// Parent partition before external validation.
+    std::size_t parentHypothesis = 0;
+    /// Source run owning the original comparison family.
+    std::string comparisonRun;
+    /// External examples restored from the parent ledger.
+    Failures priorFailures;
+    /// Adaptive search on previously inspected data.
+    bool exploratory = false;
+    /// Original comparison family for exact replay.
+    std::optional<PermutationTest> calibration;
+    /// Number of conditional strata, zero when inactive.
+    std::uint32_t phaseControl = 0;
+    double merit = 0; ///< Training rank.
 
     /**
      * @brief Look up a frozen code without extending the vocabulary.
@@ -56,11 +74,42 @@ struct TypeModel
  * @param[in,out] summary Search counts and budget names.
  * @param stop Cooperative cancellation between candidate batches.
  * @param[in,out] diagnostics Optional scope ledger and dependency list.
+ * @param fields Optional shared role and dependency analysis.
  * @return Deterministically ordered models, empty on cancellation.
  */
 [[nodiscard]] std::vector<TypeModel> Discover(const ReplayPlan& plan, std::span<const MessageRecord> rows,
                                               boundary::SearchSummary& summary, std::stop_token stop,
-                                              Diagnostics* diagnostics = nullptr);
+                                              Diagnostics* diagnostics = nullptr,
+                                              std::shared_ptr<const FieldAnalysis> fields = {});
+
+/**
+ * @brief Freeze only supplied rules and component controls on the discovery
+ * set.
+ * @param plan Scope and framing controls.
+ * @param rows Training records with role protections applied.
+ * @param requested Explicit expression, without rank filtering.
+ * @param[in,out] summary Actual work and exhausted limits.
+ * @param[in,out] diagnostics Scope-level decisions.
+ * @param[in,out] rejected Detailed decisions for failed fits.
+ * @param fields Shared role analysis for these rows.
+ * @param stop Cooperative cancellation.
+ * @return Up to three models, without global proposal or ranking.
+ */
+[[nodiscard]] std::vector<TypeModel> Specify(const ReplayPlan& plan, std::span<const MessageRecord> rows,
+                                             const TypeRule& requested, boundary::SearchSummary& summary,
+                                             Diagnostics& diagnostics, std::vector<RuleAudit>& rejected,
+                                             std::shared_ptr<const FieldAnalysis> fields, std::stop_token stop);
+
+/**
+ * @brief Refit controls on the same discovery rows under an explicit ordinal
+ * phase.
+ * @param[in,out] model Restored selector and independent targets.
+ * @param rows Primary discovery rows with phase slots and exclusions applied.
+ * @param period Positive slot count resolved from a frozen periodic
+ * identifier.
+ * @pre Rows, field graph and model originate from the same scope.
+ */
+void Condition(TypeModel& model, std::span<const MessageRecord> rows, std::uint32_t period);
 
 /// Incremental trial state with fixed memory per model and class.
 class TypeVerifier final
@@ -77,6 +126,13 @@ public:
                  std::stop_token stop = {});
     /// Release internal histograms and comparison state.
     ~TypeVerifier();
+
+    /**
+     * @brief Reuse primary observations and validate only appended files.
+     * @param prior Parent report matching the current input and scope.
+     * @pre Every bound model has a published origin in this report.
+     */
+    void RestorePrimary(const TypeReport& prior);
 
     /**
      * @brief Check every decision and accumulate held-out predictions.
@@ -97,9 +153,11 @@ public:
     /**
      * @brief Group equal assignments, rank and publish evidence once.
      * @param[in,out] search Receives trial and rejection counts.
+     * @param[out] audits Optional pre-merge evidence for every formal trial.
      * @return Owned hypotheses without report IDs.
      */
-    [[nodiscard]] std::vector<TypeHypothesis> Finish(boundary::SearchSummary& search) &&;
+    [[nodiscard]] std::vector<TypeHypothesis> Finish(boundary::SearchSummary& search,
+                                                     std::vector<RuleAudit>* audits = nullptr) &&;
 
 private:
     /// Per-pass observations. No mutable state escapes a verification.

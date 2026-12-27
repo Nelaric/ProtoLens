@@ -127,6 +127,80 @@ void ApplyRoles(MessageRecord& row, std::span<const FramingRule> rules, std::spa
     }
 }
 
+// Preserve role analysis on the original record. Only the selector/target pass
+// applies the region filter, including dynamic offsets and all guard bytes.
+void ProjectWindow(MessageRecord& row, const Source& source, std::span<const FramingRule> rules,
+                   const std::shared_ptr<const FieldWindow>& window)
+{
+    if (!window)
+        return;
+    row.window = window;
+    for (std::size_t i = 0; i < window->extra.size(); ++i)
+    {
+        const Field field = window->extra[i];
+        if ((field.anchor == Anchor::FieldEnd && !row.fieldEnd) ||
+            (field.anchor == Anchor::PayloadStart && !row.payloadStart))
+            continue;
+        const std::uint64_t base = field.anchor == Anchor::RecordEnd      ? row.length
+                                   : field.anchor == Anchor::FieldEnd     ? row.fieldEnd
+                                   : field.anchor == Anchor::PayloadStart ? *row.payloadStart
+                                                                          : 0;
+        if (field.offset < 0 && static_cast<std::uint64_t>(-static_cast<std::int64_t>(field.offset)) > base)
+            continue;
+        const std::uint64_t pos = base + field.offset;
+        if (pos >= row.length || pos < MessageBudget::Prefix + row.interior.size() ||
+            row.length - pos <= MessageBudget::Tail)
+            continue;
+        row.projected.push_back({pos, i, {0, row.rules}});
+    }
+    if (row.projected.empty())
+        return;
+    std::ranges::stable_sort(row.projected, {}, &ProjectedSymbol::index);
+    const auto duplicates = std::ranges::unique(row.projected, {}, &ProjectedSymbol::index);
+    row.projected.erase(duplicates.begin(), duplicates.end());
+    for (std::size_t i = 0; i < rules.size(); ++i)
+    {
+        const Roles role(rules[i], source.bytes);
+        for (ProjectedSymbol& part : row.projected)
+            if ((part.index >= role.begin && part.index < role.end) || part.index < role.prefix ||
+                row.length - part.index <= role.suffix)
+                part.symbol.rules &= ~(1ull << i);
+    }
+    const EscapedLengthRule* escaped = std::get_if<EscapedLengthRule>(&rules.front());
+    std::uint64_t cursor = row.payloadStart.value_or(0);
+    std::uint64_t decoded = cursor;
+    for (ProjectedSymbol& part : row.projected)
+    {
+        std::uint64_t index = part.index;
+        if (escaped && index >= decoded)
+        {
+            while (decoded < index && cursor < source.bytes.size())
+            {
+                const EscapeStep step = escaped->escape.DecodePair(source.bytes.subspan(cursor));
+                if (step.status != RecordStatus::Complete)
+                    return;
+                cursor += step.rawWidth;
+                ++decoded;
+            }
+            index = cursor;
+        }
+        if (index >= source.bytes.size())
+            break;
+        const auto bytes = source.bytes.subspan(index);
+        const EscapeStep step = escaped && index >= row.payloadStart.value_or(0)
+                                    ? escaped->escape.DecodePair(bytes)
+                                    : EscapeStep{RecordStatus::Complete, 1, bytes.front()};
+        if (step.status != RecordStatus::Complete)
+            return;
+        const ByteRange raw = source.Map({index, index + step.rawWidth});
+        const bool known =
+            step.decoded &&
+            (!source.outer || source.outer->Known({source.base + index, source.base + index + step.rawWidth}));
+        part.symbol = {raw.begin, part.symbol.rules, static_cast<std::uint32_t>(raw.Size()),
+                       step.decoded.value_or(std::byte{}), known};
+    }
+}
+
 MessageRecord Project(const Source& source, const CompletedRecord& record, std::span<const FramingRule> rules,
                       std::uint64_t ordinal, bool validation, ByteRange parent = {})
 {
@@ -138,6 +212,20 @@ MessageRecord Project(const Source& source, const CompletedRecord& record, std::
     row.length = record.range.Size() - record.overhead;
     row.overhead = source.raw.Size() - row.length;
     row.opaque = source.outer && !source.outer->Known(record.range);
+    if (source.outer && (source.raw.Size() != source.bytes.size() || row.opaque))
+    {
+        std::shared_ptr<LayerImage> layer = std::make_shared<LayerImage>();
+        layer->bytes.assign(source.bytes.begin(), source.bytes.end());
+        layer->cuts.reserve(source.bytes.size() + 1);
+        layer->cuts.push_back(0);
+        for (std::size_t i = 0; i < source.bytes.size(); ++i)
+        {
+            if (!source.outer->Known({source.base + i, source.base + i + 1}))
+                layer->unknown.push_back(static_cast<std::uint32_t>(i));
+            layer->cuts.push_back(static_cast<std::uint32_t>(source.Map({i, i + 1}).end - source.raw.begin));
+        }
+        row.layer = std::move(layer);
+    }
     row.rules = rules.size() == 64 ? ~0ull : (1ull << rules.size()) - 1;
     const std::size_t keep = source.raw.Size() <= MessageBudget::RepeatBytes
                                  ? source.wire.size()
@@ -389,6 +477,7 @@ private:
         }
         const Source source{bytes, bytes, range, nullptr, 0, tail};
         MessageRecord row = Project(source, complete, plan_.rules, ordinal, range.begin >= plan_.info.validationStart);
+        ProjectWindow(row, source, plan_.rules, plan_.window);
         if (!tail.empty())
         {
             if (const EscapedLengthRule* rule = std::get_if<EscapedLengthRule>(&plan_.rules.front()))
@@ -396,6 +485,45 @@ private:
                 const Result<void> result = StuffedTail(row, *rule, stop);
                 if (!result)
                     return std::unexpected(result.error());
+            }
+            // A crossing record keeps only the head and tail. Read the sparse
+            // absolute positions in small chunks even on multi-megabyte messages.
+            std::uint64_t raw = row.payloadStart.value_or(0);
+            std::uint64_t logical = raw;
+            const auto* escaped = std::get_if<EscapedLengthRule>(&plan_.rules.front());
+            std::vector<std::byte> chunk;
+            std::uint64_t start = 0;
+            for (ProjectedSymbol& part : row.projected)
+            {
+                if (part.symbol.width)
+                    continue;
+                if (!escaped)
+                    raw = logical = part.index;
+                while (logical <= part.index)
+                {
+                    if (raw >= range.Size())
+                        return Failure();
+                    if (raw < start || raw + 2 > start + chunk.size())
+                    {
+                        if (stop.stop_requested())
+                            return std::unexpected(Error::From(TaskCancelled{}));
+                        start = raw;
+                        chunk.resize(std::min<std::uint64_t>(65536, range.Size() - raw));
+                        const Result<void> read = input_.ReadAt(range.begin + raw, chunk);
+                        if (!read)
+                            return std::unexpected(read.error());
+                    }
+                    const auto bytes = std::span(chunk).subspan(raw - start);
+                    const EscapeStep step = escaped ? escaped->escape.DecodePair(bytes)
+                                                    : EscapeStep{RecordStatus::Complete, 1, bytes.front()};
+                    if (step.status != RecordStatus::Complete)
+                        return Failure();
+                    if (logical == part.index)
+                        part.symbol = {range.begin + raw, part.symbol.rules, step.rawWidth,
+                                       step.decoded.value_or(std::byte{}), step.decoded.has_value()};
+                    raw += step.rawWidth;
+                    ++logical;
+                }
             }
         }
         if (!plan_.group->nested.empty() && range.Size() <= 1024 * 1024 && nested_.TryConsumeNestedBytes(range.Size()))
@@ -414,6 +542,8 @@ private:
     std::array<std::byte, MessageBudget::Tail> tail_{};
 };
 
+bool Included(const ReplayPlan& plan, const RecordContext& context);
+
 /// Every parent starts a fresh child cursor and a new ordered sequence.
 class ChildReplay final
 {
@@ -427,6 +557,33 @@ public:
     {
         const NestedStructure& child = *plan_.path.front();
         const FramingRule parentRule = plan_.group->rules.at(child.parentRule - 1).Rule();
+        std::map<std::uint64_t, std::uint64_t> ordinals;
+        const auto& region = plan_.group->region;
+        // A sampled parent index is not an original ordinal. Reconstruct
+        // nonuniform cut numbers only when the relationship view needs them.
+        if (plan_.parentGap && !plan_.file && plan_.parents.size() < region.lengths.count &&
+            region.lengths.minimum != region.lengths.maximum)
+        {
+            ReplayPlan outer = plan_;
+            outer.path.clear();
+            outer.rules = {parentRule};
+            outer.info.ruleIds = {child.parentRule};
+            std::size_t pos = 0;
+            const RecordVisitor number = [&](const MessageRecord& row, const MessageRecord*)
+            {
+                if (pos < plan_.parents.size() && plan_.parents[pos].begin == row.raw.begin)
+                {
+                    ordinals.emplace(row.raw.begin, row.ordinal);
+                    ++pos;
+                }
+                return pos < plan_.parents.size();
+            };
+            auto counted = RootReplay(input_, outer, number).Run(stop_, 1024 * 1024);
+            if (!counted)
+                return std::unexpected(counted.error());
+        }
+        std::uint64_t number = 0;
+        parentNumbers_.resize(plan_.path.size());
         for (const ByteRange parent : plan_.parents)
         {
             if (stop_.stop_requested())
@@ -439,8 +596,11 @@ public:
             const PayloadView whole(wire_, origin_);
             const ByteRange local{0, parent.Size()};
             std::optional<PayloadView> payload = PayloadView::Interior(whole, local, parentRule, child.layout);
-            if (!payload)
-                continue;
+            std::uint64_t ordinal = ++number;
+            if (!plan_.file && region.lengths.minimum && region.lengths.minimum == region.lengths.maximum)
+                ordinal = 1 + (parent.begin - region.prefix.end) / region.lengths.minimum;
+            else if (const auto found = ordinals.find(parent.begin); found != ordinals.end())
+                ordinal = found->second;
             std::uint64_t overhead = 0;
             if (const EscapedLengthRule* escaped = std::get_if<EscapedLengthRule>(&parentRule))
             {
@@ -449,9 +609,14 @@ public:
                     continue;
                 overhead = wire_.size() - measured.length;
             }
-            const MessageRecord ancestor =
-                Project({wire_, wire_, parent}, {local, 0, overhead}, std::span(&parentRule, 1), 0,
-                        parent.begin >= plan_.info.validationStart);
+            MessageRecord ancestor = Project({wire_, wire_, parent}, {local, 0, overhead}, std::span(&parentRule, 1),
+                                             ordinal, parent.begin >= plan_.info.validationStart);
+            Annotate(ancestor);
+            if (!payload)
+            {
+                Gap(ancestor, 0, "LAYOUT_NOT_APPLICABLE");
+                continue;
+            }
             if (!Descend(*payload, ancestor, 0))
                 break;
         }
@@ -461,12 +626,34 @@ public:
     }
 
 private:
+    void Annotate(MessageRecord& parent) const
+    {
+        if (plan_.capture && plan_.file < plan_.capture->intervals.size())
+        {
+            parent.context = plan_.capture->Find(plan_.file, parent.raw);
+            if (plan_.file)
+                parent.context.file += plan_.priorFiles;
+        }
+    }
+    void Gap(const MessageRecord& parent, std::size_t level, std::string_view reason) const
+    {
+        if (plan_.parentGap && level + 1 == plan_.path.size() && Included(plan_, parent.context))
+            plan_.parentGap(parent, reason);
+    }
     bool Descend(const PayloadView& payload, const MessageRecord& parent, std::size_t level)
     {
         const NestedStructure& child = *plan_.path[level];
         std::vector<CompletedRecord> records;
-        if (payload.Partition(child.rule, records) != RecordStatus::Complete)
+        if (payload.Bytes().empty())
+        {
+            Gap(parent, level, "EMPTY_PAYLOAD");
             return true;
+        }
+        if (payload.Partition(child.rule, records) != RecordStatus::Complete || records.empty())
+        {
+            Gap(parent, level, "CHILD_FRAMING_UNAVAILABLE");
+            return true;
+        }
         const bool terminal = level + 1 == plan_.path.size();
         const std::span<const FramingRule> rules =
             terminal ? std::span<const FramingRule>(plan_.rules) : std::span<const FramingRule>(&child.rule, 1);
@@ -479,7 +666,12 @@ private:
             const Source source{payload.Bytes().subspan(record.range.begin, record.range.Size()),
                                 std::span(wire_).subspan(raw.begin - origin_, raw.Size()), raw, &payload,
                                 record.range.begin};
-            MessageRecord row = Project(source, record, rules, terminal ? ++count_ : 0, parent.validation, parent.raw);
+            MessageRecord row = Project(source, record, rules, terminal ? ++count_ : ++parentNumbers_[level],
+                                        parent.validation, parent.raw);
+            if (!terminal)
+                Annotate(row);
+            if (terminal)
+                ProjectWindow(row, source, rules, plan_.window);
             row.sibling = ++sibling;
             if (terminal)
             {
@@ -492,6 +684,8 @@ private:
             const NestedStructure& next = *plan_.path[level + 1];
             const std::optional<PayloadView> inner =
                 PayloadView::Interior(payload, record.range, child.rule, next.layout);
+            if (!inner)
+                Gap(row, level + 1, "LAYOUT_NOT_APPLICABLE");
             if (inner && !Descend(*inner, row, level + 1))
                 return false;
         }
@@ -504,6 +698,7 @@ private:
     std::stop_token stop_;
     std::uint64_t origin_ = 0;
     std::uint64_t count_ = 0;
+    std::vector<std::uint64_t> parentNumbers_;
     std::vector<std::byte> wire_;
 };
 bool Included(const ReplayPlan& plan, const RecordContext& context)
@@ -528,6 +723,8 @@ void MapRule(MessageRecord& row, std::size_t bit)
         row.nested->rules <<= bit;
     for (Symbol& symbol : row.symbols)
         symbol.rules <<= bit;
+    for (ProjectedSymbol& part : row.projected)
+        part.symbol.rules <<= bit;
     for (Symbol& symbol : row.interior)
         symbol.rules <<= bit;
 }
@@ -565,6 +762,8 @@ Result<std::uint64_t> RecordReplay::Visit(const RecordVisitor& visitor, std::sto
                                           std::uint32_t blockSize) const
 {
     std::uint64_t selected = 0;
+    std::optional<SequenceKey> previous;
+    std::uint64_t origin = 0;
     const RecordVisitor annotated = [&](const MessageRecord& source, const MessageRecord* parent)
     {
         const RecordContext context = plan_.capture->Find(plan_.file, source.raw);
@@ -574,10 +773,22 @@ Result<std::uint64_t> RecordReplay::Visit(const RecordVisitor& visitor, std::sto
         MessageRecord row = source;
         row.context = context;
         if (plan_.file)
+            row.context.file += plan_.priorFiles;
+        if (plan_.phaseControl)
+        {
+            if (previous != row.Sequence())
+            {
+                origin = row.ordinal;
+                previous = row.Sequence();
+            }
+            row.phase = (row.ordinal - origin) % plan_.phaseControl;
+        }
+        if (plan_.file)
             MapRule(row, plan_.ruleBit);
         return visitor(row, parent);
     };
-    const bool decorate = plan_.capture && (plan_.file || !plan_.capture->intervals.front().empty());
+    const bool decorate =
+        plan_.capture && (plan_.phaseControl || plan_.file || !plan_.capture->intervals.front().empty());
     const RecordVisitor& visit = decorate ? annotated : visitor;
     Result<std::uint64_t> count;
     if (plan_.path.empty())

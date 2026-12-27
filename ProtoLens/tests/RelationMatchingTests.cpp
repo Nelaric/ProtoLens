@@ -11,6 +11,7 @@ import protolens.analysis.message.boundary.hypothesis;
 import protolens.analysis.message.type;
 import protolens.analysis.message.type.report;
 import protolens.analysis.message.relation;
+import protolens.analysis.message.periodic.report;
 import protolens.analysis.message.relation.report;
 
 namespace
@@ -296,6 +297,39 @@ void SequenceControls()
     Check(std::ranges::any_of(results, [](const Relationship& result) { return result.rule.kind == Kind::Contains; }));
 }
 
+void ScheduledKeys()
+{
+    type::TypeModel model = Model();
+    const Field cyclic{Anchor::RecordStart, 1};
+    const Field transaction{Anchor::RecordStart, 2};
+    periodic::PeriodicHypothesis schedule;
+    schedule.confirmed = true;
+    schedule.rule.selector = cyclic;
+    schedule.rule.period = 22;
+    for (unsigned k = 0; k < 22; ++k)
+        schedule.rule.phases.push_back({k / 2, 8, 8});
+    Rows rows;
+    for (unsigned i = 0; i < 512; ++i)
+        rows.push_back(Row(i, {i % 2 ? 144u : 16u, (i / 2) % 11, i / 2}, i >= 384));
+    ScopeInfo info;
+    info.support = Support::Strong;
+    boundary::SearchSummary summary;
+    RelationDetector detector(info, std::span(&model, 1), nullptr, std::span(rows).first(384), summary, {},
+                              std::span(&schedule, 1));
+    for (const MessageRecord& row : rows)
+        detector.Observe(row, nullptr);
+    const std::vector<Relationship> results = std::move(detector).Finish(summary);
+    for (Kind kind : {Kind::FieldMatch, Kind::Pair})
+    {
+        const Relationship& slot = Find(results, kind, cyclic, cyclic);
+        Check(slot.rule.periodic && slot.validation.prediction.matched > 60);
+        Check(slot.validation.IndependentGain() == 0 && slot.support == Support::Weak);
+        const Relationship& independent = Find(results, kind, transaction, transaction);
+        Check(!independent.rule.periodic && independent.validation.IndependentGain() > 0.9);
+        Check(independent.support != Support::Weak);
+    }
+}
+
 void Repeats()
 {
     Rows rows;
@@ -332,6 +366,7 @@ try
     OrderedPatterns();
     UntypedAndWrap();
     SequenceControls();
+    ScheduledKeys();
     Repeats();
     return 0;
 }

@@ -57,6 +57,7 @@ std::vector<std::size_t> SelectRoots(const BoundaryReport& report)
     offer(0);
     for (const bool fixed : {false, true})
     {
+        std::optional<std::size_t> candidate;
         for (std::size_t i = 0; i < report.hypotheses.size(); ++i)
         {
             const FramingHypothesis& group = report.hypotheses[i];
@@ -67,10 +68,23 @@ std::vector<std::size_t> SelectRoots(const BoundaryReport& report)
             if (stride == fixed && (group.BestRule().support != Support::Weak ||
                                     report.hypotheses.front().BestRule().support == Support::Weak))
             {
-                offer(i);
-                break;
+                if (!candidate)
+                    candidate = i;
+                if (fixed)
+                    break;
+                // A schedule can make two or more consecutive records
+                // look like a single recurring envelope. Preserve the
+                // finer, equally supported full-stream interpretation.
+                const FramingHypothesis& current = report.hypotheses[*candidate];
+                const std::uint64_t count = current.region.lengths.count;
+                if (current.BestRule().support == group.BestRule().support && group.region.lengths.count > count &&
+                    group.region.lengths.count % count == 0 &&
+                    group.region.lengths.count / count <= MessageBudget::Sequence)
+                    candidate = i;
             }
         }
+        if (candidate)
+            offer(*candidate);
     }
     for (std::size_t i = 0; i < report.hypotheses.size() && roots.size() < MessageBudget::Groups; ++i)
         offer(i);

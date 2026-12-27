@@ -345,6 +345,16 @@ void DependencyItem(Json& item, const Dependency& edge)
 }
 } // namespace
 
+void Equation(Json& object, const Dependency& edge)
+{
+    DependencyItem(object, edge);
+}
+
+void TargetDescription(Json& object, const Target& target)
+{
+    FeatureSpec(object, target);
+}
+
 void RuleTests(Json& object, const RuleEvidence& rule)
 {
     std::vector<std::string_view> roles;
@@ -420,7 +430,12 @@ void StructuralTests(Json& object, const TypeValidation& validation)
                                        item.Put("informative", feature.informative);
                                    });
                   });
-    const PermutationTest& test = validation.permutation;
+    Permutations(object, validation.permutation);
+    object.List("checks", validation.checks, CheckResult);
+}
+
+void Permutations(Json& object, const PermutationTest& test)
+{
     object.Put("permutation_trials", test.trials);
     object.Put("permutation_rows", test.rows);
     object.Put("simultaneous_tests", test.comparisons);
@@ -431,7 +446,6 @@ void StructuralTests(Json& object, const TypeValidation& validation)
     object.Number("p_value", test.pValue);
     object.Number("adjusted_p_value", test.adjustedP);
     object.Put("statistical_significance", test.significance);
-    object.List("checks", validation.checks, CheckResult);
 }
 
 void Partition(Json& object, const TypeHypothesis& hypothesis)
@@ -489,6 +503,29 @@ void Audit(Json& object, const Diagnostics& diagnostics)
                     item.Put("step", role.step);
                     item.Put("wraps", role.wraps);
                 });
+    object.List("signals", diagnostics.signals,
+                [](Json& item, const SignalEvidence& signal)
+                {
+                    item.Put("family", signal.family);
+                    item.Put("scope_trial", signal.scopeTrial);
+                    item.Put("method", signal.method);
+                    item.Put("conclusion", signal.conclusion);
+                    item.Put("discovery_confirmed", signal.confirmed);
+                    if (signal.selector)
+                    {
+                        item.Object("selector", [&](Json& value) { Selector(value, *signal.selector); });
+                        item.Put("period", signal.period);
+                        item.Put("axis", signal.axis);
+                        item.Integer("identifier", signal.identifier);
+                    }
+                    if (signal.storage.Size())
+                        item.Range("storage_example", signal.storage);
+                    constexpr std::array levels{"STRONG", "SUPPORTED", "WEAK"};
+                    item.Put("evidence", levels[std::to_underlying(signal.support)]);
+                    item.Put("comparable", signal.comparable);
+                    item.Put("matched", signal.matched);
+                    item.Put("reasons", signal.reasons);
+                });
     object.List("dependencies", diagnostics.dependencies, DependencyItem);
     object.List("candidate_decisions", diagnostics.decisions,
                 [](Json& item, const CandidateDecision& decision)
@@ -498,6 +535,8 @@ void Audit(Json& object, const Diagnostics& diagnostics)
                     item.Put("reason", decision.reason);
                     item.Put("count", decision.count);
                     item.Put("dependency_ids", decision.dependencies);
+                    item.Put("retained", decision.examples.size());
+                    item.Put("omitted", decision.count - decision.examples.size());
                     item.List("examples", decision.examples, Selector);
                     if (!decision.ablations.empty())
                         item.List("ablations", decision.ablations, Removal);

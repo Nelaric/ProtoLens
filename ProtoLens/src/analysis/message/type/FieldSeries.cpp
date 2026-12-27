@@ -2,7 +2,7 @@
 
 /**
  * @file
- * @brief Find counters, clocks, size fields and aggregate check bytes.
+ * @brief Find counters, clocks, size fields and source identities.
  */
 module protolens.analysis.message.type.series;
 
@@ -336,67 +336,6 @@ std::optional<Dependency> Length(Rows rows, const FieldSeries& stream)
     return {};
 }
 
-/// Try only explicitly enumerated, non-cryptographic wire checks.
-std::optional<RoleEvidence> CheckBytes(Rows rows, const FieldSeries& stream)
-{
-    if (stream.distinct < 6 || stream.known < 12)
-        return {};
-    std::array<bool, 5> candidates{true, true, true, true, true};
-    std::uint64_t checked = 0;
-    for (std::size_t i = 0; i < rows.size(); ++i)
-    {
-        const MessageRecord& row = rows[i];
-        if (!stream.available[i] || row.opaque || row.length > MessageBudget::RepeatBytes ||
-            row.length < stream.width + 2)
-            continue;
-        const Reading reading = row.Read(stream.field);
-        std::uint32_t sum = 0;
-        std::uint32_t folded = 0;
-        std::uint32_t crc16 = 0xffff;
-        std::uint32_t crc32 = 0xffffffff;
-        for (std::size_t j = 0; j < row.length; ++j)
-        {
-            if (j >= reading.index && j - reading.index < stream.width)
-                continue;
-            const Symbol* symbol = row.At(j);
-            if (row.logical.size() != row.length && (!symbol || !symbol->known))
-                return {};
-            const unsigned byte =
-                std::to_integer<unsigned>(row.logical.size() == row.length ? row.logical[j] : symbol->value);
-            sum += byte;
-            folded ^= byte;
-            if (stream.width == 2)
-            {
-                crc16 ^= byte << 8;
-                for (int bit = 0; bit < 8; ++bit)
-                    crc16 = (crc16 & 0x8000) ? (crc16 << 1) ^ 0x1021 : crc16 << 1;
-            }
-            else if (stream.width == 4)
-            {
-                crc32 ^= byte;
-                for (int bit = 0; bit < 8; ++bit)
-                    crc32 = (crc32 & 1) ? (crc32 >> 1) ^ 0xedb88320 : crc32 >> 1;
-            }
-        }
-        const std::uint32_t expected = stream.values[i];
-        const std::uint32_t mask = *stream.field.CounterMaximum();
-        candidates[0] &= (sum & mask) == expected;
-        candidates[1] &= ((0u - sum) & mask) == expected;
-        candidates[2] &= stream.width == 1 && folded == expected;
-        candidates[3] &= stream.width == 2 && (crc16 & 0xffff) == expected;
-        candidates[4] &= stream.width == 4 && ~crc32 == expected;
-        if (std::ranges::none_of(candidates, std::identity{}))
-            return {};
-        ++checked;
-    }
-    if (checked < 12 || checked * 5 < stream.known * 4)
-        return {};
-    constexpr std::array names{"SUM", "NEGATIVE_SUM", "XOR", "CRC16_CCITT_FALSE", "CRC32_IEEE"};
-    const std::size_t index = std::ranges::find(candidates, true) - candidates.begin();
-    return RoleEvidence{stream.field, Role::Checksum, checked >= 16 && stream.distinct >= 8, checked, checked, 0, 0,
-                        names[index], stream.width};
-}
-
 void Inspect(Rows rows, const FieldSeries& stream, FieldInventory& inventory, Diagnostics& report)
 {
     const auto mark = [&](RoleEvidence observation, Sources sources)
@@ -424,8 +363,6 @@ void Inspect(Rows rows, const FieldSeries& stream, FieldInventory& inventory, Di
               stream.known, stream.known, edge.constant, 0, edge.domain, stream.width},
              stream.changing);
     }
-    if (const std::optional<RoleEvidence> check = CheckBytes(rows, stream))
-        mark(*check, stream.changing);
     if (stream.width > 1 && stream.changing.count() == 1)
         return;
     for (const bool session : {true, false})

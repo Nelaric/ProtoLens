@@ -50,13 +50,15 @@ export template <class TOptions> class ParameterSchema final
         std::function<bool(TOptions&, std::string_view)> assign;
     };
 
-    /// Required positional file name and its destination member.
+    /// Positional file name and its destination member.
     struct Operand
     {
         /// Unique label within the positional declarations.
         CliName name;
         /// Member selected on the current invocation only.
         std::filesystem::path TOptions::*member;
+        /// Optional operands may only follow required ones.
+        bool required;
     };
 
 public:
@@ -77,16 +79,19 @@ public:
         Declaration& operator=(const Declaration&) = delete;
 
         /**
-         * @brief Register a required file operand in positional order.
+         * @brief Register a file operand in positional order.
          * @param name Unprefixed operand label.
+         * @param required Whether the operand must be present outside help.
          * @param member Path member on the current settings instance.
          * @validation CliName checks spelling. Validate checks uniqueness.
          * @throws std::invalid_argument For an invalid label or null member.
          */
-        void Input(std::string_view name, std::filesystem::path TOptions::*member)
+        void Input(std::string_view name, std::filesystem::path TOptions::*member, bool required = true)
         {
             RequireMember(member);
-            schema_.operands_.push_back({CliName(name), member});
+            if (required && !schema_.operands_.empty() && !schema_.operands_.back().required)
+                throw std::invalid_argument("Required operand after optional operand");
+            schema_.operands_.push_back({CliName(name), member, required});
         }
 
         /**
@@ -112,12 +117,14 @@ public:
          * @param option Checked spellings for the field.
          * @param member Integer initialized from the command defaults.
          * @param range Inclusive bounds for both default and explicit values.
+         * @param supplied Optional flag distinguishing omission from an explicit
+         * default.
          * @validation Check the default now. Each conversion requires a complete
          * int inside the same interval.
          * @failure Invalid user input leaves this assignment uncommitted.
          * @throws std::invalid_argument For a null member or invalid default.
          */
-        void Integer(Option option, int TOptions::*member, IntegerRange range = {})
+        void Integer(Option option, int TOptions::*member, IntegerRange range = {}, bool TOptions::*supplied = nullptr)
         {
             RequireMember(member);
             if (!range.Contains(schema_.defaults_.*member))
@@ -125,7 +132,7 @@ public:
                 throw std::invalid_argument("Integer default outside range for --" + std::string(option.Name()));
             }
             Add(std::move(option), Kind::Integer,
-                [member, range](TOptions& values, std::string_view text)
+                [member, range, supplied](TOptions& values, std::string_view text)
                 {
                     const std::optional<int> parsed = range.Parse(text);
                     if (!parsed)
@@ -133,23 +140,52 @@ public:
                         return false;
                     }
                     values.*member = *parsed;
+                    if (supplied)
+                        values.*supplied = true;
                     return true;
                 });
         }
 
         /**
-         * @brief Register text that may explicitly be empty.
+         * @brief Bind an optional wide decimal integer, including a leading minus.
+         * @param option Name of the option.
+         * @param member Destination left empty when not supplied.
+         * @validation Accept an entire signed decimal token in range.
+         * @throws std::invalid_argument For a null member.
+         */
+        void Signed(Option option, std::optional<std::int64_t> TOptions::*member)
+        {
+            RequireMember(member);
+            Add(std::move(option), Kind::Integer,
+                [member](TOptions& values, std::string_view text)
+                {
+                    if (text.empty())
+                        return false;
+                    std::int64_t parsed = 0;
+                    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+                    if (error != std::errc{} || end != text.data() + text.size())
+                        return false;
+                    values.*member = parsed;
+                    return true;
+                });
+        }
+
+        /**
+         * @brief Register a text option with an explicit empty-value policy.
+         * @param allowEmpty Accept a supplied empty value when true.
          * @param option Long and short spellings.
          * @param member String retaining its default when omitted.
          * @validation RequireMember checks the target. Bind checks arity.
          * @throws std::invalid_argument For a null member.
          */
-        void Text(Option option, std::string TOptions::*member)
+        void Text(Option option, std::string TOptions::*member, bool allowEmpty = true)
         {
             RequireMember(member);
             Add(std::move(option), Kind::Single,
-                [member](TOptions& values, std::string_view text)
+                [member, allowEmpty](TOptions& values, std::string_view text)
                 {
+                    if (!allowEmpty && text.empty())
+                        return false;
                     values.*member = text;
                     return true;
                 });
@@ -410,7 +446,7 @@ private:
     TOptions defaults_{};
     /// Conversion rules in registration order.
     std::vector<Field> fields_;
-    /// Required path operands in positional order.
+    /// Path operands in positional order.
     std::vector<Operand> operands_;
 };
 
@@ -489,7 +525,7 @@ public:
                 break;
             }
         }
-        return globals.Help() || operand_ == schema.operands_.size();
+        return globals.Help() || operand_ == schema.operands_.size() || !schema.operands_[operand_].required;
     }
 
 private:
